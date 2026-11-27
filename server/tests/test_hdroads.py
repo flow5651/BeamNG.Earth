@@ -252,6 +252,28 @@ class BridgeTest(unittest.TestCase):
         z = cut(lat, lon, self._valley_at(lat, lon))
         self.assertAlmostEqual(float(z[0]), -8.0, msg="a valley under the deck is not filled")
 
+    def test_the_far_tiles_ground_is_cut_under_a_deck(self):
+        """The rendered near ground (the far tiles) goes through the same cut: without it the far tiles held the
+        bridge's ridge over the deck (the Sarapul bridge, the user 2026-11-27)."""
+        hill = self._hill_at
+
+        class _Dem:
+            def sample(self, la, lo, zoom, progress=None):
+                return hill(la, lo)
+
+        dem = _Dem()
+        cut = hdroads.deck_cut_dem(dem, self.frame, (-200.0, -200.0, 400.0, 400.0), self._hill_at)
+        self.assertIsNot(cut, dem, "the near far ground goes through the cut")
+        lat, lon, _ = self.frame.enu_to_geodetic(np.array([100.0, 100.0, 350.0]),
+                                                 np.array([0.0, 20.0, 0.0]), np.zeros(3))
+        z = cut.sample(lat, lon, 16)
+        self.assertLess(float(z[0]), -0.2, "under the deck the rendered ground is cut")
+        self.assertAlmostEqual(float(z[1]), 5.0, msg="beside the deck the hill is kept")
+        self.assertAlmostEqual(float(z[2]), 0.0, msg="past the abutment the ground is kept")
+        far = _Dem()
+        self.assertIs(hdroads.deck_cut_dem(far, self.frame, (5000.0, 5000.0, 5100.0, 5100.0), self._flat), far,
+                      "no deck near: the far tile's ground is not wrapped")
+
 
 def _marking_geojson(frame, cls=4, width=7.0, lanes=2, oneway=False):
     """A two-lane road along y = 0 (x -40..40) and a crosswalk route across it at x = 0 (its ends on the sidewalks).

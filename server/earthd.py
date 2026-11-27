@@ -6308,7 +6308,14 @@ class Server:
                                            zoom, q, ref_zoom, self.near_visual in BLOCK_DRAWN, self.layout)
                 built = None
             else:
-                built = farfield.build_tile(anchor.frame, src, node, zoom, q, ref_zoom,
+                src2 = src
+                import hdroads
+                if hdroads.enabled() and lvl <= 0:      # (the model's decks: the rendered near ground lowered under them)
+                    def _delev(la, lo):
+                        z = self.ground(anchor.frame, la, lo, self.dem.sample(la, lo, zoom))
+                        return g.apply(la, lo, z, gradingmod.ROAD_LIFT) if g is not None else z
+                    src2 = hdroads.deck_cut_dem(src, anchor.frame, tuple(node.bbox), _delev)
+                built = farfield.build_tile(anchor.frame, src2, node, zoom, q, ref_zoom,
                                             with_sink=self.near_visual in BLOCK_DRAWN, layout=self.layout)
         t1 = time.perf_counter()
         geo_wait = 0.0

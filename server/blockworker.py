@@ -3511,9 +3511,16 @@ def _far_global_key(z, x, y, zoom, ref_zoom, layout):
 
 def _far_key(lat, lon, tile, zoom, q, ref_zoom, with_sink, layout):
     """What a far tile's geometry is built from (the revisit cache's key)."""
-    return (round(float(lat), 7), round(float(lon), 7), (tile.level, tile.i, tile.j), zoom,
-            None if q is None else float(q), ref_zoom, bool(with_sink), repr(layout),
-            _s.md.versions() if _s.md is not None else None, _s.sea is not None, _s.airports is not None)
+    k = (round(float(lat), 7), round(float(lon), 7), (tile.level, tile.i, tile.j), zoom,
+         None if q is None else float(q), ref_zoom, bool(with_sink), repr(layout),
+         _s.md.versions() if _s.md is not None else None, _s.sea is not None, _s.airports is not None)
+    import hdroads
+    if tile.level <= 0 and hdroads.enabled():        # (the near ground is cut under the model's decks; an anchor
+        bb = hdroads._model_lonlat_box()             #  near the model rebuilds, the rest of the world keeps its tiles)
+        pad = 0.12                                   # (~13 km)
+        if bb is not None and bb[1] - pad <= float(lat) <= bb[3] + pad and bb[0] - pad <= float(lon) <= bb[2] + pad:
+            k += (hdroads.key(),)
+    return k
 
 
 def _built_blob(built):
@@ -3550,6 +3557,12 @@ def _far_geometry(aid, lat, lon, tile, zoom, q, ref_zoom, with_sink, layout):
     # (past the graded levels: the bridges the elevation holds under decks taken out where already found, DeckGroundDem)
     src = (gradingmod.GradedDem(base, g) if tile.level <= 0 else gradingmod.DeckGroundDem(base, g)) \
         if g is not None else base
+    import hdroads
+    if hdroads.enabled() and tile.level <= 0:      # (the model's decks: the rendered near ground lowered under them)
+        def _delev(la, lo):
+            z = ground(frame, la, lo, _s.dem.sample(la, lo, zoom))
+            return g.apply(la, lo, z, gradingmod.ROAD_LIFT) if g is not None else z
+        src = hdroads.deck_cut_dem(src, frame, tuple(tile.bbox), _delev)
     return farfield.build_tile(frame, src, tile, zoom, q, ref_zoom, with_sink=with_sink,
                                layout=layout)
 

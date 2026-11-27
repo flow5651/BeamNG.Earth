@@ -912,6 +912,32 @@ class _DeckCut:
         return out.reshape(zf.shape)
 
 
+class _DeckCutDem:
+    """dem.Dem with sample() lowered under the model's bridge decks (bridge_cut): a far tile's rendered near ground
+    goes through it, as the terrain block's does, so the deck has no hump of the hill under it."""
+
+    def __init__(self, dem, cut):
+        self._dem, self._cut = dem, cut
+
+    def sample(self, lat, lon, zoom, progress=None):
+        base = self._dem.sample(lat, lon, zoom, progress) if progress is not None else self._dem.sample(lat, lon, zoom)
+        return self._cut(lat, lon, base)
+
+    def __getattr__(self, name):
+        return getattr(self._dem, name)
+
+
+def deck_cut_dem(dem, frame, box, elev):
+    """The dem with the ground under the model's bridge decks lowered (bridge_cut) for a far tile; `dem` itself when
+    the model is off or no deck is near. The rendered near ground then matches the terrain block and the deck of the
+    road tile (without it the far tiles held the bridge's ridge over the deck: the Sarapul bridge, the user
+    2026-11-27)."""
+    if not enabled():
+        return dem
+    cut = bridge_cut(frame, box, elev)
+    return dem if cut is _no_cut else _DeckCutDem(dem, cut)
+
+
 def walks(frame, box, elev, out, skin_margin=0.0):
     """The sidewalk runs along the model's streets for one tile, appended to out (roads.build_tile's walks: the
     one the sidewalk mesh, sidewalks.py, is built from): each street's two walks, their centrelines offset from
