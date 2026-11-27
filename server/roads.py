@@ -10482,6 +10482,34 @@ def _tunnel_chunks(tunnels, cells, exact, terrain_paint=True):
     return roadmarkings.paint(out)
 
 
+def bridge_decks(frame, bseen, elev):
+    """The densified centrelines of the bridge parts of `bseen` and their straight heights between the abutments
+    (`deck_heights`: the span the abutments alone give, the ground under it NOT clamped in). `bseen` is {fid:
+    (Features, i, spec)}, as `_bridge_chunks` reads it. Returns [(fid, spec, xy (k, 2), z (k,), lon)]: the profile
+    an external model's deck is built from, and the one whose ground the terrain is cut for (hdroads.bridge_cut),
+    so the deck can be a smooth span and not a profile lifted over the ground under it. Pure given `elev`."""
+    if not bseen:
+        return []
+    parts = []                                  # (fid, spec, xy (k, 2), lon)
+    for fid in sorted(bseen):
+        feats, i, spec = bseen[fid]
+        for ring in bridge_parts(feats, i):
+            if len(ring) >= 2:
+                e, n = mapgeom.enu_xy(feats, frame, ring)
+                parts.append((fid, spec, densify(np.stack([e, n], axis=1), DECK_STEP),
+                              float(np.mean(ring[:, 0]))))
+    if not parts:
+        return []
+
+    def ground(xy):
+        la, lo, _ = frame.enu_to_geodetic(xy[:, 0], xy[:, 1], 0.0)
+        h = np.asarray(elev(la, lo), np.float64)
+        return frame.geodetic_to_enu(la, lo, h)[2]
+    zs = deck_heights([p[2] for p in parts], ground)
+    return [(fid, spec, xy, np.asarray(z, np.float64), lon)
+            for (fid, spec, xy, lon), z in zip(parts, zs)]
+
+
 def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=None, shift_of=None, width_of=None,
                    context_of=None, context_m=None, left_hand=False, country=None, piers_out=None):
     """The chunks of the bridges crossing the tile box `exact` (deck surfaces flagged "deck", their
@@ -10542,26 +10570,18 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                             shift_of, width_of, context_m, marks_of=marks_of)
     if not bseen:
         return []
-    parts = []                                  # (fid, spec, xy (k, 2), lon)
-    for fid in sorted(bseen):
-        feats, i, spec = bseen[fid]
-        for ring in bridge_parts(feats, i):
-            if len(ring) >= 2:
-                e, n = mapgeom.enu_xy(feats, frame, ring)
-                parts.append((fid, spec, densify(np.stack([e, n], axis=1), DECK_STEP),
-                              float(np.mean(ring[:, 0]))))
-    if not parts:
-        return []
 
     def ground(xy):
         la, lo, _ = frame.enu_to_geodetic(xy[:, 0], xy[:, 1], 0.0)
         h = np.asarray(elev(la, lo), np.float64)
         return frame.geodetic_to_enu(la, lo, h)[2]
-    zs = deck_heights([p[2] for p in parts], ground)
-    allxy = np.concatenate([p[2] for p in parts])
+    decks_in = bridge_decks(frame, bseen, elev)
+    if not decks_in:
+        return []
+    allxy = np.concatenate([p[2] for p in decks_in])
     gz = ground(allxy)                          # one call: the ground under every deck point
     decks, k = [], 0
-    for (fid, spec, xy, lon), z in zip(parts, zs):
+    for fid, spec, xy, z, lon in decks_in:
         g = gz[k:k + len(xy)]
         k += len(xy)
         if not np.isfinite(z).all():

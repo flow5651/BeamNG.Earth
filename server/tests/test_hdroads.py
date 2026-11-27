@@ -154,6 +154,7 @@ class BridgeTest(unittest.TestCase):
         hdroads._furn_frames.clear()
         hdroads._model = None
         hdroads._model_read = False
+        hdroads._model_box[0], hdroads._model_box[1] = None, False
 
     def tearDown(self):
         hdroads.PATH = None
@@ -163,6 +164,7 @@ class BridgeTest(unittest.TestCase):
         hdroads._furn_frames.clear()
         hdroads._model = None
         hdroads._model_read = False
+        hdroads._model_box[0], hdroads._model_box[1] = None, False
         try:
             os.unlink(self.path)
         except OSError:
@@ -218,6 +220,37 @@ class BridgeTest(unittest.TestCase):
         xs = [p[0] for p in decks[0]["n"]]
         self.assertLessEqual(min(xs), -99.0)        # the whole stitched span, not the last part alone
         self.assertGreaterEqual(max(xs), 299.0)
+
+    def _hill_at(self, la, lo):
+        """A 5 m hill under the bridge's middle (the Sarapul bridge's hillside), 0 at both abutments."""
+        e, _n, _ = self.frame.geodetic_to_enu(la, lo, 0.0)
+        e = np.asarray(e)
+        return np.where((e > -50) & (e < 250), 5.0, 0.0)
+
+    def test_ground_under_a_deck_is_cut_for_a_smooth_span(self):
+        """The bridge over a hillside: the ground under the deck is cut (the deck stays the straight span its
+        abutments give), so the deck is not lifted over the hill as two humps (the Sarapul bridge, 2026-11-27)."""
+        cut = hdroads.bridge_cut(self.frame, (-200.0, -200.0, 400.0, 400.0), self._hill_at)
+        lat, lon, _ = self.frame.enu_to_geodetic(np.array([100.0, 100.0, 350.0]),
+                                                 np.array([0.0, 20.0, 0.0]), np.zeros(3))
+        z = cut(lat, lon, self._hill_at(lat, lon))
+        self.assertLess(z[0], -0.2, "the ground under the deck is cut below the deck")
+        self.assertAlmostEqual(float(z[1]), 5.0, msg="beside the deck the hill is kept")
+        self.assertAlmostEqual(float(z[2]), 0.0, msg="past the abutment the ground is kept")
+        chunks, _ = hdroads.bridge_chunks(
+            self.frame, (-200.0, -200.0, 400.0, 400.0),
+            lambda a, b: cut(a, b, self._hill_at(a, b)), country="RU")
+        decks = [c for c in chunks if c.get("deck") and not c.get("ctx")]
+        self.assertTrue(decks)
+        zs = [p[2] for p in decks[0]["n"]]
+        self.assertLess(max(zs) - min(zs), 0.2, "a smooth deck between the abutments, not one humped over the hill")
+
+    def test_a_valley_under_a_deck_is_kept(self):
+        """The cut only lowers the ground: the ground already below a deck (a river, a rail cutting) stays there."""
+        cut = hdroads.bridge_cut(self.frame, (-200.0, -200.0, 400.0, 400.0), self._valley_at)
+        lat, lon, _ = self.frame.enu_to_geodetic(np.array([100.0]), np.array([0.0]), np.zeros(1))
+        z = cut(lat, lon, self._valley_at(lat, lon))
+        self.assertAlmostEqual(float(z[0]), -8.0, msg="a valley under the deck is not filled")
 
 
 def _marking_geojson(frame, cls=4, width=7.0, lanes=2, oneway=False):

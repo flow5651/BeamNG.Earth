@@ -50,6 +50,9 @@ PATH = os.environ.get(ENV)          # a GeoJSON of hd_road features, or None (th
 # The tile content's format, part of the revisit key beside the model's identity: bump it when the chunks this module
 # builds change, so the tiles cached by the old builder are rebuilt (the stitched bridge decks, 2026-11-27).
 CONTENT_FORMAT = 3
+# The ground's format (bridge_cut: the ground under a deck cut for it): part of the block keys too, for the terrain
+# cached before the cut would otherwise keep the deck a profile lifted over the ground under it.
+TERRAIN_FORMAT = 1
 
 # The stock West Coast USA asphalt (roads.LOOK["paved"]): what every class falls back to.
 ASPHALT = {"m": "road_asphalt_2lane", "tl": 11.0, "p": 20}
@@ -100,6 +103,7 @@ _lock = threading.Lock()
 _roads = None                       # [(id, class (int), width (float), lon (n,), lat (n,), level, lanes, oneway)]
 _frames = {}                        # (lat0, lon0) -> [(class, width, xy (n, 2)), ...]
 FRAMES_KEPT = 8                     # anchor / geotile frames kept (one model, many frames over a session)
+_model_box = [None, False]          # the model's (lon0, lat0, lon1, lat1), and whether it was read
 _model = None                       # (lon0, lat0, [ring (k, 2) local]) of the junction mouths, or None
 _model_read = False                 # (the model read once: a missing one is not looked for every tile)
 _jframes = {}                       # (lat0, lon0) -> [xy (k, 2) in the frame's ENU]
@@ -122,7 +126,7 @@ def key():
         return ()
     try:
         st = os.stat(PATH)
-        out = (CONTENT_FORMAT, os.path.abspath(PATH), int(st.st_mtime), int(st.st_size))
+        out = (CONTENT_FORMAT, TERRAIN_FORMAT, os.path.abspath(PATH), int(st.st_mtime), int(st.st_size))
     except OSError:
         return ()
     m = _model_path()
@@ -278,6 +282,25 @@ def roads():
             if _roads is None:
                 _roads = _load(PATH) if enabled() else []
     return _roads
+
+
+def _model_lonlat_box():
+    """The model's (lon0, lat0, lon1, lat1), or None (no model): the cheap test that keeps a block or tile far from
+    the model (the whole world's blocks are built) from converting every one of its roads to that frame's ENU."""
+    with _lock:
+        if _model_box[1]:
+            return _model_box[0]
+    data = roads()
+    box = None
+    if data:
+        lo0 = min(float(np.min(r[3])) for r in data)
+        lo1 = max(float(np.max(r[3])) for r in data)
+        la0 = min(float(np.min(r[4])) for r in data)
+        la1 = max(float(np.max(r[4])) for r in data)
+        box = (lo0, la0, lo1, la1)
+    with _lock:
+        _model_box[0], _model_box[1] = box, True
+    return box
 
 
 def _frame_roads(frame):
@@ -768,6 +791,125 @@ def bridge_chunks(frame, box, elev, left_hand=False, country=None):
     ch = roadsmod._bridge_chunks(frame, bseen, elev, box, None, cells, walks, None, None, None,
                                  left_hand=left_hand, country=country, piers_out=piers)
     return ch, piers
+
+
+CUT_GAP_M = 0.45        # m the ground under a deck is lowered below it (the deck lifted off the ground: no z-fighting)
+CUT_WIDTH_M = 3.0       # m past the deck's half width the cut fades out (its side slopes)
+CUT_END_M = 5.0         # m from each abutment the cut fades to nothing (the deck meets the ground there)
+CUT_PARAPET_M = 1.0     # m the parapets stand past the carriageway's half width
+
+
+def bridge_cut(frame, box, elev, gap=CUT_GAP_M):
+    """The ground under the model's bridge decks, lowered so the deck `roads._bridge_chunks` builds can be the smooth
+    span its abutments alone give (roads.bridge_decks), not a profile lifted over the ground under it: a bridge over a
+    hillside and a rail cutting had its deck rise over both, a roller-coaster of two humps (the Sarapul bridge, the
+    user 2026-11-27). (la, lo, z) -> z: the ground under a deck `gap` below the deck within the deck's width, faded to
+    nothing at the deck's ends (the abutments, where the deck meets the ground the road goes on from) and edges; ground
+    already below a deck (a valley, the rail cutting) is kept. The terrain block and the road tile apply the same cut,
+    so the deck (clamped to the ground under it by _bridge_chunks) is no longer lifted by the ground: it stays the
+    straight span. Returns the ground untouched when no deck is near (the OSM tiles' ground is the same as before)."""
+    import roads as roadsmod
+    bb = _model_lonlat_box()
+    if bb is None:
+        return _no_cut
+    la, lo, _ = frame.enu_to_geodetic(np.array([box[0], box[2], box[0], box[2]]),
+                                      np.array([box[1], box[1], box[3], box[3]]), np.zeros(4))
+    pad = 0.01                  # (~1 km: the model's own roads' reach past a block's edge is 400 m)
+    if (float(np.max(la)) < bb[1] - pad or float(np.min(la)) > bb[3] + pad
+            or float(np.max(lo)) < bb[0] - pad or float(np.min(lo)) > bb[2] + pad):
+        return _no_cut
+    feats = _bridge_features(frame, box)
+    if feats is None or len(feats) == 0:
+        return _no_cut
+    specs = roadsmod.bridge_specs(feats)
+    bseen = {str(feats.ids[i]): (feats, i, specs[i]) for i in range(len(feats)) if specs[i] is not None}
+    decks = []
+    for _fid, spec, xy, z, _lon in roadsmod.bridge_decks(frame, bseen, elev):
+        if xy is None or len(xy) < 2 or not np.isfinite(z).all():
+            continue
+        decks.append((np.asarray(xy, np.float64), np.asarray(z, np.float64),
+                      max(1.0, float(spec.width) / 2.0) + CUT_PARAPET_M))
+    if not decks:
+        return _no_cut
+    return _DeckCut(frame, decks, float(gap))
+
+
+def _no_cut(la, lo, z):
+    """bridge_cut's no-op (no deck near: the ground is returned untouched)."""
+    return z
+
+
+class _DeckCut:
+    """bridge_cut's cut function: the ground within a deck's footprint lowered to CUT_GAP_M below the deck's own
+    height there, faded out at the abutments (CUT_END_M) and past the half width (CUT_WIDTH_M). Vectorised: a block's
+    grid is sampled in chunks, so the cut is computed only for the samples in the decks' padded lat/lon boxes (the rest
+    of a block is one cheap pair of comparisons)."""
+
+    def __init__(self, frame, decks, gap):
+        self.frame, self.gap = frame, float(gap)
+        self.segs = []                  # (x0, y0, x1, y1, z0, z1, len, arc0, total, half) per deck
+        la0 = lo0 = np.inf
+        la1 = lo1 = -np.inf
+        for xy, z, half in decks:
+            dxy = np.diff(xy, axis=0)
+            seg = np.hypot(dxy[:, 0], dxy[:, 1])
+            ok = seg > 1e-6
+            if not ok.any():
+                continue
+            arc = np.r_[0.0, np.cumsum(seg[ok])]
+            self.segs.append((xy[:-1, 0][ok], xy[:-1, 1][ok], xy[1:, 0][ok], xy[1:, 1][ok],
+                              z[:-1][ok], z[1:][ok], seg[ok], arc[:-1], float(arc[-1]), float(half)))
+            la, lo, _ = frame.enu_to_geodetic(xy[:, 0], xy[:, 1], 0.0)
+            pad = float(half) + CUT_WIDTH_M + CUT_END_M + 2.0
+            dla = pad / 110540.0
+            dlo = pad / (111320.0 * max(abs(float(np.cos(np.radians(np.mean(la))))), 0.02))
+            la0 = min(la0, float(np.min(la)) - dla)
+            lo0 = min(lo0, float(np.min(lo)) - dlo)
+            la1 = max(la1, float(np.max(la)) + dla)
+            lo1 = max(lo1, float(np.max(lo)) + dlo)
+        self.box = (la0, lo0, la1, lo1) if self.segs else None
+
+    def __call__(self, la, lo, z):
+        if self.box is None:
+            return z
+        zf = np.asarray(z, np.float64)
+        LA, LO = np.broadcast_arrays(np.asarray(la, np.float64), np.asarray(lo, np.float64))
+        if zf.shape != LA.shape:            # (not the ground the grid sampled: leave it alone)
+            return z
+        flat_la, flat_lo = LA.ravel(), LO.ravel()
+        mask = ((flat_la >= self.box[0]) & (flat_la <= self.box[2]) &
+                (flat_lo >= self.box[1]) & (flat_lo <= self.box[3]))
+        if not mask.any():
+            return z
+        px, py, _ = self.frame.geodetic_to_enu(flat_la[mask], flat_lo[mask], 0.0)
+        tgt = zf.ravel()[mask].copy()
+        for x0, y0, x1, y1, z0, z1, L, arc0, total, half in self.segs:
+            best = np.full(px.shape, np.inf)
+            bz = np.zeros(px.shape)
+            bs = np.zeros(px.shape)
+            for j in range(len(L)):
+                dx, dy = x1[j] - x0[j], y1[j] - y0[j]
+                t = ((px - x0[j]) * dx + (py - y0[j]) * dy) / (L[j] * L[j])
+                np.clip(t, 0.0, 1.0, out=t)
+                qx, qy = x0[j] + t * dx, y0[j] + t * dy
+                d2 = (px - qx) ** 2 + (py - qy) ** 2
+                m = d2 < best
+                if not m.any():
+                    continue
+                best[m] = d2[m]
+                bz[m] = z0[j] + t[m] * (z1[j] - z0[j])
+                bs[m] = arc0[j] + t[m] * L[j]
+            d = np.sqrt(best)
+            w = 1.0 - np.clip((d - half) / CUT_WIDTH_M, 0.0, 1.0)              # 1 under the deck, 0 past its slope
+            we = np.minimum(np.clip(bs / CUT_END_M, 0.0, 1.0),               # 0 at the abutments, 1 between
+                            np.clip((total - bs) / CUT_END_M, 0.0, 1.0))
+            cut = np.isfinite(best) & (w > 0.0) & (we > 0.0)
+            if not cut.any():
+                continue
+            tgt[cut] = np.minimum(tgt[cut], bz[cut] - self.gap * w[cut] * we[cut])
+        out = zf.ravel().copy()
+        out[mask] = tgt
+        return out.reshape(zf.shape)
 
 
 def walks(frame, box, elev, out, skin_margin=0.0):

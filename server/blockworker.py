@@ -894,6 +894,14 @@ def _build(aid, lat, lon, hm_zoom, q, cx, cy, size, out_dir, name, ter_name=None
             z = roadsmod.block_arch_raise(tun, cell_fn, frame, la, lo, z, (cx - half, cy - half, cx + half, cy + half))
             part_s["arch"] = part_s.get("arch", 0.0) + time.perf_counter() - t1
             return z
+    import hdroads
+    if hdroads.enabled() and not provisional:   # (BNE_HD_ROADS: the ground under the model's decks cut for them)
+        half = size * heightmap.SQUARE / 2
+        _base = gen
+        _cut = hdroads.bridge_cut(frame, (cx - half, cy - half, cx + half, cy + half), elev)
+
+        def gen(la, lo):        # (the ground under a deck lowered: the deck stays the smooth span, hdroads.bridge_cut)
+            return _cut(la, lo, _base(la, lo))
     l0_st = {}                  # (a provisional block's L0 roads: its painted roads' corridors flattened, l0roads.py)
     info = heightmap.generate(frame, gen, os.path.join(out_dir, name), cx, cy, q=q, size=size, keep=keep,
                               chunks=chunks, ground_at=tuple(ground_at),
@@ -1522,9 +1530,16 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
             de_routes = _de_routes(_s.md, cell_keys)
     mark("anchor")
 
-    def elev(la, lo):           # the physics ground (lifted under roads: grading.ROAD_LIFT)
+    def elev_raw(la, lo):       # the physics ground (lifted under roads: grading.ROAD_LIFT)
         z = ground(frame, la, lo, _s.dem.sample(la, lo, zoom))
         return g.apply(la, lo, z, gradingmod.ROAD_LIFT) if g is not None else z
+    import hdroads
+    _hd_cut = (hdroads.bridge_cut(frame, roadsmod.tile_bbox(tx, ty), elev_raw)
+               if hdroads.enabled() else None)      # (BNE_HD_ROADS: the ground under the model's decks cut for them)
+
+    def elev(la, lo):           # (the deck is a smooth span: the ground under it cut, hdroads.bridge_cut)
+        z = elev_raw(la, lo)
+        return _hd_cut(la, lo, z) if _hd_cut is not None else z
     P.elev = elev
     bridges = _bridges(None, frame, elev)
     tunnels = tunnel_profiles(None, frame, elev, g)

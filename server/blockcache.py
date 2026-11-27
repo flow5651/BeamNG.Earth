@@ -210,11 +210,13 @@ def settings(grading, md, widths, surface, sea, airports, lids):
     """The settings that change a block, as the key holds them (the caller's state: blockworker._State or earthd.Server)."""
     import grading as gradingmod
     import roads as roadsmod
+    import hdroads
     db = getattr(airports, "db", None)
     return (bool(grading), md is not None, widths is not None, surface is not None, sea is not None,
             None if airports is None else str(getattr(db, "snapshot", "?")), lids is not None,
             repr(getattr(roadsmod, "ROADS_IN_GROUND", None)), float(gradingmod.ROAD_LIFT),
             _sites_signature(),     # (the sitesground levelling rules: ground_rules holds them)
+            *hdroads.key(),        # (an external model: the ground under its bridge decks is cut for them)
             None if surface is None else (bool(getattr(surface, "gas_pads", False)),
                                           bool(getattr(surface, "bus_pads", False)),
                                           getattr(surface, "extra_pads", None) is not None))
