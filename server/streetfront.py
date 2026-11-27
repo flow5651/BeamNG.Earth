@@ -112,8 +112,9 @@ def tags_of(feats, i):
     return tags if isinstance(tags, dict) else {}
 
 
-def _areas(frame, cells, box):
-    """Paved destination polygons and areas to leave open, in the tile's frame."""
+def _areas(frame, cells, box, water_out=None):
+    """Paved destination polygons and areas to leave open, in the tile's frame. water_out: a list that gets the water
+    rings too (city_frontage's Russia: a front garden is paved over to reach the house, a river is not)."""
     import plazas
     import surface
 
@@ -155,6 +156,8 @@ def _areas(frame, cells, box):
                 rings = [np.column_stack(mapgeom.enu_xy(feats, frame, ring)) for ring in part]
                 if green:
                     protected.append(rings[0])
+                    if feats.layer == "water" and water_out is not None:
+                        water_out.append(rings[0])
                     if cls in GREEN - {"grass", "flowerbed", "garden", "hedge"} or tags.get("access") == "public":
                         public_green.append(rings[0])
                 elif hard:
@@ -558,9 +561,20 @@ CITY_CLASSES = COMMERCIAL | {"commercial", "retail", "office", "hotel", "civic",
                              "apartments", "college", "university", "hospital", "train_station", "transportation",
                              "church", "cathedral", "mixed_use", "parking", "warehouse"}
 
+# Russia (only there): the sidewalk runs out to the houses' walls, not just a city block's shopfronts. A 2.5 m strip
+# along a Russian street left the yard between it and the house (the user, 2026-11-27: "тротуар короткий ... не
+# доходит до дома"; the wish before: "тротуар по ширине от дороги до дома"). A detached house stands further back
+# than a shopfront and leaves gaps (drives, gardens), so the reach is longer, the slab wider, and fewer of the run's
+# points need a wall behind them to widen it. A mapped lawn still stops it (a garden between a house and its fence is
+# not paved), as do a street, water and a barrier.
+RU_FRONT_M = 10.0
+RU_WALK_MAX = 12.0
+RU_HIT = 0.35
 
-def city_targets(items, origin, dense):
-    """The drawn rings (tile frame + origin) of the city buildings of a road tile's items (city_frontage)."""
+
+def city_targets(items, origin, dense, houses=False):
+    """The drawn rings (tile frame + origin) of the city buildings of a road tile's items (city_frontage); houses:
+    the houses too (Russia's sidewalks run to them, see RU_FRONT_M)."""
     import buildings
     from francehouses import HOUSE_CLASSES, UNTYPED
 
@@ -572,13 +586,17 @@ def city_targets(items, origin, dense):
         cls = spec.cls or ""
         floors = spec.floors or 0
         house = cls in HOUSE_CLASSES or (cls in UNTYPED and floors <= 2 and not spec.shop)
-        if spec.shop or cls in CITY_CLASSES or floors >= CITY_FLOORS or (dense and not house):
+        if houses or spec.shop or cls in CITY_CLASSES or floors >= CITY_FLOORS or (dense and not house):
             out.append(buildings.drawn_ring(spec) + origin)
     return out
 
 
-def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways):
-    """Widen the sidewalk runs out to the city buildings behind them (in place; see CITY_ON). The number widened."""
+def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways,
+                     front_m=CITY_FRONT_M, walk_max=CITY_WALK_MAX, hit=CITY_HIT):
+    """Widen the sidewalk runs out to the city buildings behind them (in place; see CITY_ON). The number widened.
+    front_m: how far behind a run's back a wall is looked for; walk_max: the widest slab; hit: the share of the run's
+    points that must have a wall behind them. Russia's houses are reached with RU_FRONT_M / RU_WALK_MAX / RU_HIT
+    (city_frontage's russia)."""
     import roads
     import sidewalks
 
@@ -590,7 +608,7 @@ def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways):
     n = 0
     for walk in walks:
         if ("pts" not in walk or walk.get("detached") or walk.get("median") or walk.get("mapped")
-                or walk.get("bay_shifted") or walk["w"] >= CITY_WALK_MAX):
+                or walk.get("bay_shifted") or walk["w"] >= walk_max):
             continue
         line = roads.densify(np.asarray(walk["pts"], np.float64), 1.5)
         if dnp.norm(np.diff(line[:, :2], axis=0), axis=1).sum() < 8.:
@@ -599,15 +617,15 @@ def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways):
         curb, out = sidewalks.run_geometry(line, walk["side"], width)
         back = curb[:, :2] + out * width
         norm = out / np.maximum(1e-9, dnp.norm(out, axis=1))[:, None]
-        reach = frontage.rays(back, norm, CITY_FRONT_M)
-        hit = np.isfinite(reach) & (reach >= .18)
-        if hit.mean() < CITY_HIT:
+        reach = frontage.rays(back, norm, front_m)
+        found = np.isfinite(reach) & (reach >= .18)
+        if found.mean() < hit:
             continue
-        extra = float(np.floor(np.percentile(reach[hit], CITY_PCT) * 4.) / 4.)
-        stop = block.rays(back, norm, CITY_FRONT_M)          # (green, barriers: never past them)
+        extra = float(np.floor(np.percentile(reach[found], CITY_PCT) * 4.) / 4.)
+        stop = block.rays(back, norm, front_m)          # (green, water, barriers: never past them)
         if np.isfinite(stop).any():
             extra = min(extra, float(np.nanmin(stop)) - .1)
-        extra = min(extra, CITY_WALK_MAX - width)
+        extra = min(extra, walk_max - width)
         if extra < CITY_MIN_EXTRA_M:
             continue
         end = back + extra * out
@@ -621,31 +639,39 @@ def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways):
     return n
 
 
-def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z_at=None, redrape=False):
-    """Widen a city tile's sidewalks to its buildings outside Europe's details (widen_city_walks); the number."""
+def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z_at=None, redrape=False,
+                  russia=False):
+    """Widen a city tile's sidewalks to its buildings outside Europe's details (widen_city_walks); the number.
+    russia: the sidewalks run out to the houses' walls too (RU_FRONT_M, RU_WALK_MAX, RU_HIT: only Russia, the
+    user's street there reaches the houses)."""
     import logging
     import roads
     import sidewalks
 
     if not CITY_ON or not items or not walks:
         return 0
+    front_m = RU_FRONT_M if russia else CITY_FRONT_M
+    walk_max = RU_WALK_MAX if russia else CITY_WALK_MAX
+    hit = RU_HIT if russia else CITY_HIT
     box = roads.tile_bbox(tx, ty)
-    targets = city_targets(items, np.array(box[:2]), dense)
+    targets = city_targets(items, np.array(box[:2]), dense, houses=russia)
     if not targets:
         return 0
     try:
-        features = [layer for key in roads.cells_of_tile(frame, tx, ty, CITY_FRONT_M + 2.)
+        features = [layer for key in roads.cells_of_tile(frame, tx, ty, front_m + 2.)
                     for layer in md.cell(key, layers=("land_use", "infrastructure", "water"), kind="demand").layers.values()]
     except (OSError, RuntimeError, ValueError) as exc:
         logging.getLogger("earthd.roads").debug("city frontage data unavailable: %s", exc)
         return 0
-    margin = CITY_FRONT_M + 2.
+    margin = front_m + 2.
     near = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
-    areas = _areas(frame, features, near)
+    water = []
+    areas = _areas(frame, features, near, water_out=water)
     barriers = barrier_lines(frame, features, near)
-    n = widen_city_walks(walks, targets, rings, areas[1], barriers, carriageways)
+    n = widen_city_walks(walks, targets, rings, water if russia else areas[1], barriers, carriageways,
+                         front_m=front_m, walk_max=walk_max, hit=hit)
     if n:
-        walks[:] = sidewalks.clear_overlaps(walks)
+        walks[:] = sidewalks.clear_overlaps(walks, force=russia)
         if redrape:
             roads.drape_walks(frame, None, walks, z_at)
     return n

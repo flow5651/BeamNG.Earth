@@ -82,7 +82,12 @@ class GroundRulesTest(unittest.TestCase):
 
     def test_the_blocks_settings_begin_with_the_ground_rules(self):
         s = blockcache.settings(True, None, object(), None, object(), None, object())
-        self.assertEqual(blockcache.ground_rules(True, None, object(), None, object(), None, object()), s[:9])
+        self.assertEqual(blockcache.ground_rules(True, None, object(), None, object(), None, object()), s[:-1])
+
+    def test_the_sitesground_rules_are_ground_rules(self):
+        # (the ground under Russia's buildings levelled: a rule change rebuilds the blocks, tiles and models)
+        import sitesground
+        self.assertIn(sitesground.signature(), _keys()[3])
 
     def test_the_other_kept_kinds_hold_the_rules(self):
         # (their keys are made inline: the rules are a part of each, as the source says)

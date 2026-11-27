@@ -517,9 +517,10 @@ def _cut_slab(walk, edges, coverage):
     return out
 
 
-def clear_overlaps(walks):
-    """A junction slab, then a surveyed path, takes precedence over an intersecting inferred run."""
-    if len(walks) < 2 or not any(w.get("europe") for w in walks):
+def clear_overlaps(walks, force=False):
+    """A junction slab, then a surveyed path, takes precedence over an intersecting inferred run. force: trim the
+    runs that are not Europe's too (a Russian sidewalk widened to the houses, city_frontage's russia)."""
+    if len(walks) < 2 or not (force or any(w.get("europe") for w in walks)):
         return walks
     discs = [w for w in walks if "disc" in w]       # (an island's planting: no slab, kept as it is)
     if discs:

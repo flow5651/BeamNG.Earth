@@ -10483,7 +10483,7 @@ def _tunnel_chunks(tunnels, cells, exact, terrain_paint=True):
 
 
 def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=None, shift_of=None, width_of=None,
-                   context_of=None, context_m=None, left_hand=False, country=None):
+                   context_of=None, context_m=None, left_hand=False, country=None, piers_out=None):
     """The chunks of the bridges crossing the tile box `exact` (deck surfaces flagged "deck", their
     centre / edge lines; every bridge chunk "fixed": its z is the deck's, not the ground's). Deck
     heights: from `bridges` (BridgeProfiles: whole chains, shared by every tile), else from the
@@ -10574,6 +10574,9 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
             import grading
             z = np.maximum(_smooth_pinned(z, DECK_STEP, grading.SIGMA_M), g)
         decks.append((fid, spec, np.c_[xy, z], lon))
+    if piers_out is not None:       # (an external model's decks: their piers built here, BridgeProfiles not involved)
+        for _fid, spec, pts, _lon in decks:
+            piers_out.extend(pier_sites(pts[:, :2], pts[:, 2], spec.width, ground))
     return _deck_chunks(decks, exact, ground, walks=walks, shift_of=shift_of, width_of=width_of,
                         context_m=context_m, marks_of=marks_of)
 
@@ -11402,7 +11405,7 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                signals=None, marks=None, roads_out=None, skin_margin=0.0, walks_raw=None, nodes=None,
                clearance_out=None, development=None, pole_profile=None, signs=None,
                sign_obstacles=None, roadside_jobs=None, towns=None, mapped_poles=None, de_on=False, de_routes=(),
-               driveways_out=None, mapped_lamps=None, wear=None, cover_fn=None):
+               driveways_out=None, mapped_lamps=None, wear=None, cover_fn=None, piers_out=None):
     """The chunks of one tile. cells: the mapgeom.Features of the "roads" layer of every cell touching
     the tile; elev(lat, lon) -> metres (the DEM); urban_fn: as road_specs. Features in several cells are
     taken once (by id). The carriageways, then each road's sidewalks / gutters / markings (extras), cut
@@ -11433,6 +11436,30 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
     is the grassy one where grass grows to it, and its fallen leaves (roadwear.verges).
     Pure given its inputs (sorted by feature id)."""
     own_box = tile_bbox(tx, ty)                 # (a geotile's knows its own points: box_owns)
+    import hdroads
+    if hdroads.enabled():       # (BNE_HD_ROADS: an external class-based HD model takes the tile's roads over)
+        hd = hdroads.chunks(frame, tx, ty, own_box, elev, country=country)
+        if hd is not None:
+            if walks is not None:       # the model has no sidewalks: they run along its streets here
+                hdroads.walks(frame, own_box, elev, walks, skin_margin)
+                walks[:] = _without_median_returns(walks)
+                import sidewalks
+                walks[:] = sidewalks.clear_overlaps(walks)
+                if walks_raw is not None:           # (the skin's: put on its anchor's ground there)
+                    import copy
+                    walks_raw.extend(copy.deepcopy(walks))
+                drape_walks(frame, elev, walks, ground)
+            # The model's elevated roads (properties `bridge`): a real deck with its parapets and piers from the
+            # standard bridge machinery (hdroads.bridge_chunks -> bridge_specs / _bridge_chunks), not the flat ribbon.
+            bch, bpiers = hdroads.bridge_chunks(frame, own_box, elev, left_hand=left_hand, country=country)
+            for ch in bch:
+                if not ch.get("ctx"):
+                    hd.append(ch)
+                elif deck_context is not None:      # (the surrounding decks roadmesh.deck needs for its parapets)
+                    deck_context.append(ch)
+            if piers_out is not None:
+                piers_out.extend(p for p in bpiers if box_owns(own_box, p[0], p[1]))
+            return hd
     x0, y0, x1, y1 = own_box
     import furniture
     traffic_context = clearance_out is not None or (props is not None and walks is not None)

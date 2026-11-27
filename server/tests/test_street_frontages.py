@@ -228,3 +228,25 @@ class CityFrontageTest(unittest.TestCase):
             self.assertEqual(pick([spec("", 3)], True), 1)
             self.assertEqual(pick([spec("terrace", 2), spec("", 2)], True), 0, "row houses of two floors: their yards")
             self.assertEqual(pick([spec("shed", 1), spec("greenhouse", 1)], True), 0)
+
+    def test_russia_widens_the_walk_to_the_house(self):
+        """In Russia the run reaches a house's wall: a 2-floor house behind it is a target and the slab grows to it."""
+        from types import SimpleNamespace as NS
+        ring = rectangle(0., 0., 10., 10.)[:-1]
+        def spec(cls, floors):
+            return (NS(ring=ring, cls=cls, floors=floors, shop=False, deck=None, min_h=0., outline=None), None, None)
+        houses = [spec("house", 2), spec("detached", 1)]
+        with patch("buildings.drawn_ring", lambda s: s.ring):
+            self.assertEqual(len(streetfront.city_targets(houses, np.zeros(2), False)), 0, "houses keep lawns elsewhere")
+            self.assertEqual(len(streetfront.city_targets(houses, np.zeros(2), False, houses=True)), 2)
+
+        walk = dict(self.WALK, pts=np.array([[x, 4.25, 0.] for x in np.arange(-8., 33.5, 1.5)]))
+        house = [rectangle(-8., 9., 33., 20.)]           # (a wall 3.5 m behind the run's back at 5.5)
+        walks = [walk]
+        self.assertEqual(streetfront.widen_city_walks(
+            walks, house, house, [], [], STREETS, front_m=streetfront.RU_FRONT_M,
+            walk_max=streetfront.RU_WALK_MAX, hit=streetfront.RU_HIT), 1)
+        curb, back = streetfront._walk_outline(walks[0])
+        self.assertAlmostEqual(float(np.median(curb[:, 1])), 3.0, places=1, msg="the curb stays at the road")
+        self.assertGreaterEqual(float(np.median(back[:, 1])), 8.5, "the slab's back reaches the house")
+        self.assertGreater(walks[0]["w"], 5.0, "from the road to the house, not a 2.5 m strip")

@@ -195,6 +195,17 @@ def env_key():
     return tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("BNGE_") and k not in _ENV_IGNORED))
 
 
+def _sites_signature():
+    """sitesground's levelling rules (the ground under Russia's buildings levelled): the raw-countries switch and
+    the collar/plane rules. Its own module is in the code key too; this keeps a rules-only change (a packaged
+    build, an env tweak) from reusing a block, a tile or a baked model on the older ground."""
+    try:
+        import sitesground
+        return sitesground.signature()
+    except Exception:               # (no dem/map data on this import path: no signature, as before the rule)
+        return None
+
+
 def settings(grading, md, widths, surface, sea, airports, lids):
     """The settings that change a block, as the key holds them (the caller's state: blockworker._State or earthd.Server)."""
     import grading as gradingmod
@@ -203,6 +214,7 @@ def settings(grading, md, widths, surface, sea, airports, lids):
     return (bool(grading), md is not None, widths is not None, surface is not None, sea is not None,
             None if airports is None else str(getattr(db, "snapshot", "?")), lids is not None,
             repr(getattr(roadsmod, "ROADS_IN_GROUND", None)), float(gradingmod.ROAD_LIFT),
+            _sites_signature(),     # (the sitesground levelling rules: ground_rules holds them)
             None if surface is None else (bool(getattr(surface, "gas_pads", False)),
                                           bool(getattr(surface, "bus_pads", False)),
                                           getattr(surface, "extra_pads", None) is not None))
@@ -211,12 +223,12 @@ def settings(grading, md, widths, surface, sea, airports, lids):
 def ground_rules(grading, md, widths, surface, sea, airports, lids):
     """The GROUND RULES fingerprint: every server setting that changes the ground or the road geometry built on it
     (--grading, the map data, --road-widths, --surface, --sea, --airports and its snapshot, the tunnel lids, roads in
-    the ground, the road lift): settings() without the surface's pad switches, which come on with a session's first
-    pads. ONE fingerprint for everything that stands on that ground: the terrain blocks' keys (settings), the road
-    geotiles' content and skins, the trees, the sign tiles, the block photos (blockworker._ground_rules, earthd
-    Server.ground_rules). None of these is a BNE_* switch, so the revisit code key does not hold them: a skin kept
-    with --grading on was a hit with it off, on terrain that had changed (review of 2026-11-13)."""
-    return settings(grading, md, widths, surface, sea, airports, lids)[:9]
+    the ground, the road lift, the sitesground rules): settings() without the surface's pad switches, which come on
+    with a session's first pads. ONE fingerprint for everything that stands on that ground: the terrain blocks' keys
+    (settings), the road geotiles' content and skins, the trees, the sign tiles, the block photos (blockworker.
+    _ground_rules, earthd Server.ground_rules). None of these is a BNE_* switch, so the revisit code key does not
+    hold them: a skin kept with --grading on was a hit with it off, on terrain that had changed (review of 2026-11-13)."""
+    return settings(grading, md, widths, surface, sea, airports, lids)[:-1]     # (without the pads, last)
 
 
 def _versions(md):

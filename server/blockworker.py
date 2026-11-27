@@ -92,6 +92,9 @@ class _State:
         # the sea's and the lakes' floors carved in (--sea on)
         self.sea = seacarvemod.SeaCarver(md, cache_dir, dem=self.dem) if sea else None
         self.md = md if roads else None
+        # the ground under the buildings levelled (Russia's raw DSM: their roofs stand in the heights)
+        import sitesground
+        self.sites = sitesground.load(md, self.dem)
         import fra
         self.fra = fra.Crossings(cache_dir, net) if roads else None     # (the US's level crossings' devices)
         self.grading = bool(grading) and self.md is not None
@@ -674,6 +677,8 @@ def ground(frame, la, lo, z):
         z = _s.airports.apply(la, lo, z)
     if getattr(_s, "lids", None) is not None:
         z = _s.lids.apply(la, lo, z)
+    if getattr(_s, "sites", None) is not None:
+        z = _s.sites.apply(la, lo, z)
     z = _level_yards_of(_s, z, la, lo)
     if _s.sea is not None:
         z = _s.sea.carve(la, lo, z)
@@ -855,7 +860,11 @@ def _build(aid, lat, lon, hm_zoom, q, cx, cy, size, out_dir, name, ter_name=None
         t2 = time.perf_counter()
         if provisional:
             part_s["dem"] += t2 - t1
-            return _level_yards_of(_s, _s.airports.apply(la, lo, z) if _s.airports is not None else z, la, lo)
+            if _s.airports is not None:
+                z = _s.airports.apply(la, lo, z)
+            if getattr(_s, "sites", None) is not None:
+                z = _s.sites.apply(la, lo, z)
+            return _level_yards_of(_s, z, la, lo)
         z = ground(frame, la, lo, z)
         part_s["dem"] += t2 - t1
         part_s["sea"] += time.perf_counter() - t2
@@ -1175,6 +1184,7 @@ def _radar_key():
 
 def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks, lift, buildings, left_hand, mph, q,
                        gas_stations, buried, lamp_region, country=None, pole_profile=None, de_junctions=False, towns_on=False, wear=None):
+    import hdroads
     import revisit
     import threedmr
     de = ()                         # (the German junction signs on near Germany: the border data in use too)
@@ -1188,7 +1198,9 @@ def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks,
                     *_radar_key(), *_passport_key(), bool(towns_on), roadwear.wear_key(wear, lat),
                     *_surf_tags(geodesy.EnuFrame(lat, lon), *roadsmod_tile_bbox(tx, ty)),
                     _nyc_key(geodesy.EnuFrame(lat, lon), roadsmod_tile_bbox(tx, ty)) if buildings else None,
-                    bool(de_junctions), *de)     # (the German junction parts last)
+                    ("rules", _ground_rules()),      # (the ground the buildings' floors and the baked models stand on)
+                    bool(de_junctions), *de,        # (the German junction parts last)
+                    *hdroads.key())                 # (BNE_HD_ROADS: an HD model's tiles are invalidated when it changes)
     wh = _where_enu(lat, lon, *roadsmod_tile_bbox(tx, ty),
                     sidewalks=bool(sidewalks), lift=float(lift), buildings=bool(buildings),
                     gas_stations=bool(gas_stations), de_junctions=bool(de_junctions), towns_on=bool(towns_on), road_wear=roadwear.tier_of(wear),
@@ -1622,7 +1634,9 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
     town_faces = {}                     # the town signs' faces the tile's props use (towns_on)
     towns = (town_signs(frame, tx, ty, out_dir, vfs_dir, town_faces)
              if towns_on and props is not None and out_dir is not None else None)
+    hd_piers = []                       # (BNE_HD_ROADS: the model's own bridge decks' piers, built by build_tile)
     chunks = roadsmod.build_tile(frame, tx, ty, cells, elev, urban, walks=walks, deck_context=ctx, bridges=bridges, widths=_s.widths,
+                                 piers_out=hd_piers,
                                  sign_obstacles=sign_obstacles,
                                  # (the stations' made-up driveways: no sidewalk across them; nor along a square's
                                  # street-side parking rows, streetparking.plaza_bay_cuts)
@@ -1676,7 +1690,7 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
                 streetfront.city_frontage(frame, tx, ty, _s.md, frontage_walks, rings, items, near_roads,
                                           _cover >= streetfront.CITY_DENSE_COVER,
                                           z_at=lambda x, y: roadmeshmod.drawn_ground(frame, drawn, np.c_[x, y], q),
-                                          redrape=walks_raw is None)
+                                          redrape=walks_raw is None, russia=country == "RU")
             except Exception as ex:         # (the sidewalks as they are)
                 log.warning("city frontage: tile %s_%s: %s: %s", tx, ty, type(ex).__name__, ex)
         if frontage_country and front_grass is not None:
@@ -1756,7 +1770,7 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
     for finish in roadside_jobs:
         finish(guardrail_rows, [(np.asarray(ch['n']), ch['w'] / 2) for ch in drives if 'n' in ch and 'w' in ch])
     mark("roadside_signs")
-    _piers, _beams = bridges.piers_in(box), bridges.beams_in(box)
+    _piers, _beams = list(bridges.piers_in(box)) + hd_piers, bridges.beams_in(box)
     if _bridge_fps:
         _piers, _beams = buildingsmod.bridge_stub_piers(_bridge_fps, _piers, _beams)
     P.dmesh = roadmeshmod.deck(chunks, (x0, y0, 0.0), _piers, ctx, _beams, ground=cover,
@@ -2125,6 +2139,7 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
     check, earthd.Server.geo_prebuilt; models_dir: the folder of the 3dmr.eu models' cache, whose local models are
     built in: threedmr.local_signature; de_junctions: the German junction signs, near Germany with the border data
     in use, designs.cache_parts over the content's reach in its own frame)."""
+    import hdroads
     import revisit
     import threedmr
     import geotiles
@@ -2143,7 +2158,8 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
                        # (the ground rules: rules, the server's own when it asks, earthd.Server.geo_content_key)
                        ("rules", _ground_rules() if rules is None else rules),
                        _nyc_key(tile.frame, tile.box, cache_dir) if buildings else None,
-                       bool(de_junctions), *de)     # (the German junction parts last)
+                       bool(de_junctions), *de,     # (the German junction parts last)
+                       *hdroads.key())              # (BNE_HD_ROADS: an HD model's content is invalidated when it changes)
 
 
 def prebuild_geo(gx, gy, zoom, scratch, buildings, left_hand, mph, gas_stations, buried=0.0, lamp_region=None,
@@ -3512,6 +3528,8 @@ def _far_geometry(aid, lat, lon, tile, zoom, q, ref_zoom, with_sink, layout):
     g, _ = _s.anchor(aid, lat, lon)
     frame = geodesy.EnuFrame(lat, lon)
     base = _s.airports.wrap(_s.dem) if _s.airports is not None else _s.dem
+    if getattr(_s, "sites", None) is not None:
+        base = _s.sites.wrap(base)
     if _s.sea is not None:
         base = seacarvemod.SeaDem(base, _s.sea if tile.level <= seacarvemod.CARVE_MAX_LEVEL else None)
     # (past the graded levels: the bridges the elevation holds under decks taken out where already found, DeckGroundDem)

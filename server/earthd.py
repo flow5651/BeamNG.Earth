@@ -1512,6 +1512,9 @@ class Server:
         self.mapdata = mapdata      # mapdata.MapData for the roads (--roads on), else None
         if mapdata is not None and getattr(mapdata, "dem", 0) is None:
             mapdata.dem = self.dem  # (gradesep's ground)
+        # the ground under the buildings levelled (Russia's raw DSM: their roofs stand in the heights)
+        import sitesground as sitesgroundmod
+        self.sites = sitesgroundmod.load(mapdata, self.dem)
         self.grading = bool(grading) and mapdata is not None   # ground graded under roads (grading.py)
         # the lids a bare-earth DEM leaves out over a tunnel under a ground road (tunnellids.py, GitHub #1083)
         import tunnellids
@@ -3261,7 +3264,9 @@ class Server:
             towns = self.towns.maker(anchor.frame, roadsmod.cells_of_tile(anchor.frame, tx, ty,
                                                                           blockworker.TOWNS_MARGIN_M),
                                      self.out_dir, self.vfs_dir, town_faces)
+        hd_piers = []                       # (BNE_HD_ROADS: the model's own bridge decks' piers, built by build_tile)
         chunks = roadsmod.build_tile(anchor.frame, tx, ty, cells, elev, urban, walks=walks, deck_context=ctx, bridges=anchor.bridges,
+                                     piers_out=hd_piers,
                                      sign_obstacles=sign_obstacles,
                                      walk_cuts=fuel_cuts,    # (the stations' made-up driveways: no sidewalk across them)
                                      widths=self.road_widths, props=props, lines=lines, wires=wires, town=town, park=park,
@@ -3303,6 +3308,16 @@ class Server:
                                                frontage_country, self.left_hand(anchor), redrape=True, props=props,
                                                grass=front_grass)
             chunks += paving
+            if streetfront.CITY_ON and frontage_country is None:
+                # (a city's sidewalks run to the walls; in Russia they run to the houses too: "от дороги до дома")
+                try:
+                    streetfront.city_frontage(anchor.frame, tx, ty, self.mapdata, walks, rings, items, near_roads,
+                                              buildingsmod.coverage(items) >= streetfront.CITY_DENSE_COVER,
+                                              z_at=lambda x, y: roadmeshmod.drawn_ground(
+                                                  anchor.frame, drawn, np.c_[x, y], self.anchor_q(anchor)),
+                                              redrape=True, russia=self.country(anchor) == "RU")
+                except Exception as ex:     # (the sidewalks as they are)
+                    log.warning("city frontage: tile %s_%s: %s: %s", tx, ty, type(ex).__name__, ex)
             if frontage_country and front_grass is not None:
                 key = f"{anchor.frame.lat0:.8f}:{anchor.frame.lon0:.8f}:{tx}:{ty}"
                 self.keep_fuel_pads(streetfront.pad_items(anchor.frame, box, key, paving, front_grass))
@@ -3386,6 +3401,8 @@ class Server:
             _bridge_fps,
             anchor.bridges.piers_in(roadsmod.tile_bbox(tx, ty)) if anchor.bridges is not None else (),
             anchor.bridges.beams_in(roadsmod.tile_bbox(tx, ty)) if anchor.bridges is not None else ())
+        if hd_piers:                    # (BNE_HD_ROADS: the model's deck piers under its own decks)
+            _piers = list(_piers) + hd_piers
         dmesh = roadmeshmod.deck(chunks, (x0, y0, 0.0), _piers, ctx, _beams,
                                  ground=cover, parapets=parapets,
                                  low_parapet_decks=low_parapet_decks, pads=pads)
@@ -3848,6 +3865,8 @@ class Server:
             z = self.airports.apply(la, lo, z)
         if getattr(self, "lids", None) is not None:
             z = self.lids.apply(la, lo, z)
+        if getattr(self, "sites", None) is not None:
+            z = self.sites.apply(la, lo, z)
         z = blockworker._level_yards_of(self, z, la, lo)
         if self.sea is not None:
             z = self.sea.carve(la, lo, z)
@@ -4516,7 +4535,8 @@ class Server:
             z = self.dem.sample(la, lo, anchor.hm_zoom, progress)
             part_s["dem"] += time.perf_counter() - t1
             if provisional:             # the runways only (the sea floor waits on the water cells)
-                return self.airports.apply(la, lo, z) if self.airports is not None else z
+                z = self.airports.apply(la, lo, z) if self.airports is not None else z
+                return self.sites.apply(la, lo, z) if getattr(self, "sites", None) is not None else z
             t1 = time.perf_counter()
             z = self.ground(anchor.frame, la, lo, z)
             part_s["sea"] += time.perf_counter() - t1
@@ -6189,6 +6209,8 @@ class Server:
                 built = None
             else:
                 base = self.airports.wrap(self.dem) if self.airports is not None else self.dem
+                if getattr(self, "sites", None) is not None:
+                    base = self.sites.wrap(base)
                 if self.sea is not None:
                     base = seacarvemod.SeaDem(base, None)
                 built = farfield.build_global(base, tile.z, tile.x, tile.y, zoom, gref, self.layout)
@@ -6199,6 +6221,8 @@ class Server:
             part = self.piece_parts.get((anchor.id, node.key)) if node is not tile else None
             g = self.grader_for(anchor) if self.far_pool is None else None   # graded like the block (levels <= 0)
             base = self.airports.wrap(self.dem) if self.airports is not None else self.dem
+            if getattr(self, "sites", None) is not None:
+                base = self.sites.wrap(base)
             if self.sea is not None:
                 base = seacarvemod.SeaDem(base, self.sea if lvl <= seacarvemod.CARVE_MAX_LEVEL else None)
             # (past them: the bridges the elevation holds under decks taken out where already found, DeckGroundDem)
