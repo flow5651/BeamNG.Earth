@@ -2137,6 +2137,76 @@ class LocalModelsTest(unittest.TestCase):
             self.assertEqual(threedmr.local_models(d), [])
 
 
+class PassportModelsTest(unittest.TestCase):
+    """BNE_PASSPORT_MODELS: a whole region's building catalog (threedmr.passport_models), read once, cached."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        threedmr._passport.update(key=None, entries=())
+
+    def _catalog(self, entries):
+        path = os.path.join(self.tmp.name, "passport_models.json")
+        with open(path, "w") as f:
+            json.dump(entries, f)
+        return path
+
+    def test_entries_get_an_id_and_the_passport_mark(self):
+        path = self._catalog([
+            {"file": "/models/yandex_1.glb", "lat": 56.4, "lon": 53.7, "height": 9.0},
+            {"file": "/models/yandex_2.glb", "id": "passport_custom", "lat": 56.5, "lon": 53.8},
+        ])
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: path}):
+            models = threedmr.passport_models()
+        self.assertEqual([m["id"] for m in models], ["passport_yandex_1", "passport_custom"])
+        self.assertTrue(all(m["passport"] for m in models))
+        self.assertEqual(models[0]["file"], "/models/yandex_1.glb")
+
+    def test_without_the_env_it_is_empty(self):
+        path = self._catalog([{"file": "/models/a.glb", "lat": 1.0, "lon": 2.0}])
+        with mock.patch.dict(os.environ):
+            os.environ.pop(threedmr.PASSPORT_ENV, None)
+            self.assertEqual(threedmr.passport_models(), [])
+            self.assertEqual(threedmr.passport_signature(), ())
+            os.environ[threedmr.PASSPORT_ENV] = path
+            self.assertEqual(len(threedmr.passport_models()), 1)
+
+    def test_malformed_entries_are_skipped(self):
+        path = self._catalog([
+            {"file": "/models/a.glb", "lat": 1.0, "lon": 2.0},
+            {"file": "/models/b.glb", "lat": 1.0},          # no lon
+            {"lat": 1.0, "lon": 2.0},                       # no file
+            "not a dict",
+        ])
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: path}):
+            self.assertEqual([m["id"] for m in threedmr.passport_models()], ["passport_a"])
+
+    def test_a_changed_catalog_is_read_again(self):
+        # a 10k-entry file parsed per tile would dominate a tile build: the (path, size, time) key caches it
+        path = self._catalog([{"file": "/models/a.glb", "lat": 1.0, "lon": 2.0}])
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: path}):
+            first = threedmr.passport_models()
+            self.assertIs(threedmr.passport_models(), first, "the same catalog: read once")
+            self._catalog([{"file": "/models/a.glb", "lat": 1.0, "lon": 2.0},
+                           {"file": "/models/b.glb", "lat": 3.0, "lon": 4.0}])
+            self.assertEqual(len(threedmr.passport_models()), 2, "a rebuilt catalog is read again")
+
+    def test_unreadable_catalog_is_empty(self):
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: os.path.join(self.tmp.name, "nope.json")}):
+            self.assertEqual(threedmr.passport_models(), [])
+
+    def test_signature_follows_the_catalog(self):
+        # the roads revisit keys (blockworker): a catalog added or rebuilt is built in places visited before
+        path = self._catalog([{"file": "/models/a.glb", "lat": 1.0, "lon": 2.0}])
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: path}):
+            sig = threedmr.passport_signature()
+            self.assertEqual(sig, ("passport", path, os.stat(path).st_size, os.stat(path).st_mtime_ns))
+            self.assertEqual(threedmr.passport_signature(), sig)
+        gone = os.path.join(self.tmp.name, "gone.json")
+        with mock.patch.dict(os.environ, {threedmr.PASSPORT_ENV: gone}):
+            self.assertEqual(threedmr.passport_signature(), ("passport", gone, None, None))
+
+
 class TrimImageTest(unittest.TestCase):
     """GitHub #1072: the GLB's bufferView padding after a PNG's IEND (1-3 bytes) made the game draw NO TEXTURE."""
 

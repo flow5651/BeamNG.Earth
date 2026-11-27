@@ -103,6 +103,14 @@ TRANSLUCENCY_KEYS = ("alphaTest", "alphaRef")
 # gltf_mesh - road_tile_items and buildings._custom_tile_entries fold its entries into the same custom list
 # a 3dmr.eu geo-search hit lands in, told apart there only by a "local" key (never a numeric 3dmr id).
 LOCAL_MODELS_FILE = "local_models.json"
+# A whole region's building models: BNE_PASSPORT_MODELS names a JSON list of {"file" (a .glb, absolute or in
+# threedmr_cache), "lat", "lon", "height"?, "title"?} entries - one per building (the registry's passports:
+# "python3 -m registry blender", the user's Yandex footprints), the same shape local_models() uses and folded
+# into the same custom list (a "local"-keyed entry). Unlike the player's own handful, a region holds thousands
+# (Sarapul, 2026-11-27: 10k models), so it is read once per process and its revisit signature is one stat of
+# the catalog, not one per entry (local_signature).
+PASSPORT_ENV = "BNE_PASSPORT_MODELS"
+_passport = {"key": None, "entries": ()}
 
 
 class UnsupportedModelError(Exception):
@@ -377,6 +385,52 @@ def local_signature(cache_dir):
         except (OSError, TypeError, ValueError):
             out.append((repr(entry), None, None))
     return tuple(out)
+
+
+def passport_models():
+    """local_models()'s entries of the region catalog BNE_PASSPORT_MODELS ([] without it, or unreadable): one per
+    building of a whole region, not a handful hand-placed. Read once per process and cached by the catalog's
+    (path, size, mtime) - a 10k-entry file parsed per tile would dominate a tile build. Each entry gets a
+    "passport" key (the caller sets "local" beside it, so load_local_model and the suppress-under-models radius
+    treat it exactly like a player's own model) and an "id" of "passport_<file's own name without extension>";
+    an entry's own "id" wins when the catalog carries one (unique in a region-wide file)."""
+    path = os.environ.get(PASSPORT_ENV) or ""
+    if not path:
+        return []
+    try:
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return []
+    if _passport["key"] != key:
+        entries = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for e in data if isinstance(data, list) else ():
+                if not isinstance(e, dict) or "file" not in e or "lat" not in e or "lon" not in e:
+                    continue
+                name = os.path.splitext(os.path.basename(str(e["file"])))[0]
+                entries.append({**e, "id": e.get("id") or f"passport_{name}", "passport": True})
+        except (OSError, ValueError, TypeError):
+            entries = []
+        _passport["key"], _passport["entries"] = key, tuple(entries)
+        log.info("passport models: %d from %s", len(_passport["entries"]), path)
+    return _passport["entries"]
+
+
+def passport_signature():
+    """The region catalog in use (PASSPORT_ENV) for the roads revisit keys: its (path, size, mtime), one stat -
+    the entries themselves are a whole region's and would make the key huge. () without one. A catalog added,
+    moved or rebuilt (its own size/time changed) rebuilds the tiles visited before."""
+    path = os.environ.get(PASSPORT_ENV) or ""
+    if not path:
+        return ()
+    try:
+        st = os.stat(path)
+        return ("passport", path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return ("passport", path, None, None)
 
 
 def _load_stl(path, factor):

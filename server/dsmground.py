@@ -10,6 +10,8 @@ knoll is real) is taken off, softly at its edge; larger forests and whole hills 
 
     ground(a, px_m) -> float32 array (a: elevation [rows, cols] in m, px_m: its pixel size in m)
 """
+import os
+
 import numpy as np
 
 import fast
@@ -17,7 +19,12 @@ import fast
 WINDOW_M = 400.0        # features narrower than this are surface objects (blocks, and contiguous blocks between
                         # streets too narrow for 30 m pixels: Mexico City's historic centre needed ~400 m)
 THRESHOLD_M = 2.0       # a cut this deep at least is an object (GLO-30's noise is ~1-2 m)
-SLOPE_K = 0.35          # ... plus this times the ground's rise across half a window (steep ground: real knolls)
+SLOPE_K = float(os.environ.get("BNGE_DEM_GROUND_SLOPE_K", "0.7"))
+                        # ... plus this times the ground's rise across half a window (steep ground: real knolls).
+                        # 0.7, not 0.35: on GLO-30 without lidar the opening also shaves real slopes and spurs --
+                        # there is no street grid to stop it (Sarapul, 2026-11-26: a smooth ~6% hillside read
+                        # 10 m below the raw DSM, a ravine). A building's own rise still cuts it (flat ground
+                        # is unchanged: there the rise term is 0). Overridden by BNGE_DEM_GROUND_SLOPE_K.
 MAX_CUT_M = 45.0        # never lower the ground more than this (a tower's footprint in a 30 m pixel)
 RELIEF_M = 600.0        # the window the local relief is measured over ...
 RELIEF_FLAT_M = 40.0    # ... cut fully where the opened ground's relief is under this, not at all over

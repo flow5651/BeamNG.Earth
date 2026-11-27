@@ -1185,7 +1185,7 @@ def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks,
                     bool(buildings), bool(left_hand), bool(mph), None if q is None else float(q), bool(gas_stations),
                     _md_versions(bool(buildings)), float(buried), lamp_region, country,
                     pole_profile, threedmr.FEATURE_VERSION, threedmr.local_signature(os.path.dirname(out_dir)),
-                    *_radar_key(), bool(towns_on), roadwear.wear_key(wear, lat),
+                    *_radar_key(), *_passport_key(), bool(towns_on), roadwear.wear_key(wear, lat),
                     *_surf_tags(geodesy.EnuFrame(lat, lon), *roadsmod_tile_bbox(tx, ty)),
                     _nyc_key(geodesy.EnuFrame(lat, lon), roadsmod_tile_bbox(tx, ty)) if buildings else None,
                     bool(de_junctions), *de)     # (the German junction parts last)
@@ -1216,6 +1216,14 @@ def _md_versions(buildings=False):
     import osmcolours
     import osmyears
     return dict(md.versions(), osmyears=osmyears.identity(md), osmcolours=osmcolours.identity(md))
+
+
+def _passport_key():
+    """The region's building-model catalog (BNE_PASSPORT_MODELS; threedmr.passport_signature) in the road tiles'
+    revisit keys: nothing without one, so a tile built without the catalog keeps its key. With one, a building
+    model added, moved or rebuilt (the catalog's own size/time changed) is built in places visited before."""
+    import threedmr
+    return threedmr.passport_signature()
 
 
 def _nyc_key(frame, box, cache_dir=None):
@@ -2130,6 +2138,7 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
                        _md_versions(bool(buildings)) if md is None else md, float(buried), lamp_region, country,
                        GEO_SKIN_MARGIN_M,
                        pole_profile, threedmr.FEATURE_VERSION, threedmr.local_signature(models_dir), *_radar_key(),
+                       *_passport_key(),
                        bool(towns_on), roadwear.wear_key(wear, _geo_lat(key)), *_surf_tags(tile.frame, *tile.box[:4]),
                        # (the ground rules: rules, the server's own when it asks, earthd.Server.geo_content_key)
                        ("rules", _ground_rules() if rules is None else rules),

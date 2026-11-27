@@ -6598,6 +6598,22 @@ def road_tile_items(
                         "source": "local",
                     }
                 )
+        # (the region's passport models - a whole country's registry building GLBs, threedmr.passport_models -
+        # the same shape as the player's own and the same "local" path through _custom_tile_entries/_model_mesh:
+        # no fetch, no OSM yaw, procedural buildings under them left out)
+        for entry in threedmr.passport_models():
+            mlat, mlon = float(entry["lat"]), float(entry["lon"])
+            mx, my, _ = frame.geodetic_to_enu(mlat, mlon, 0.0)
+            if x0 <= mx < x1 and y0 <= my < y1:
+                custom.append(
+                    {
+                        "id": entry["id"],
+                        "xy": (float(mx), float(my)),
+                        "latlon": (mlat, mlon),
+                        "local": entry,
+                        "source": "passport",
+                    }
+                )
     return items, custom
 
 

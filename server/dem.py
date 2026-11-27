@@ -137,6 +137,41 @@ SPARSE_MIN_TILES = 16       # a sample's box of more tiles than this with points
 SPARSE_RATIO = 4            # is sampled in groups of SPARSE_GROUP x SPARSE_GROUP tiles (only the tiles near points)
 SPARSE_GROUP = 2
 
+# The DSM ground filter shaves a smooth hillside where the surface model holds no building (Sarapul, 2026-11-26:
+# Copernicus GLO-30 read 87-93 m across the town centre, ~1 m over the crossroads, and the 400 m opening reached
+# the valley 10-13 m below -- a ravine where a street and a car park are). In these countries the ground stays
+# the raw DSM (no filter): ISO 3166-1 alpha-2 codes from countrybounds, comma-separated
+# (BNGE_DEM_GROUND_RAW_COUNTRIES; "none" turns the rule off). Without the border data (countrybounds' Absent)
+# no tile matches and the filter runs everywhere as before.
+def _raw_countries():
+    v = os.environ.get("BNGE_DEM_GROUND_RAW_COUNTRIES")
+    if v is None:
+        v = "RU"
+    return frozenset(c.strip().upper() for c in v.split(",")
+                     if c.strip() and c.strip().upper() != "NONE")
+
+
+RAW_GROUND_COUNTRIES = _raw_countries()
+
+
+def country_at(lat, lon):
+    """The ISO code of the country at (lat, lon) (countrybounds.py's border bands; None without the data)."""
+    try:
+        import countrybounds
+        return countrybounds.bundled().at(lat, lon)
+    except Exception:           # (no native module, no border file: the filter as before)
+        log.debug("country lookup at %s,%s failed", lat, lon, exc_info=True)
+        return None
+
+
+def tile_lat_lon(x, y, z=GLOBAL_ZOOM):
+    """(lat, lon) of tile (x, y)'s centre at zoom z (the EPSG:3857 grid _ground12's px already uses)."""
+    n = 2 ** z
+    lon = (x + 0.5) / n * 360.0 - 180.0
+    lat = math.degrees(dmath.atan(dmath.sinh(math.pi * (1 - 2 * (y + 0.5) / n))))
+    return lat, lon
+
+
 MAPTERHORN = dict(name="mapterhorn", ext="webp", size=512,
                   url="https://tiles.mapterhorn.com/{z}/{x}/{y}.webp")
 # Mapterhorn's list of its files: the planet to z12, then one file per z6 tile with lidar under it, with the deepest
@@ -289,7 +324,14 @@ def _gauss2(a, sigma):
 
 class Dem:
     disk = cachemod.NONE    # the server's cache.Cache (last use per file, the size cap); set by earthd
-    ground_filter = True    # surface-model areas: buildings out, deeper zooms from that ground (see above)
+    ground_filter = os.environ.get("BNGE_DEM_GROUND", "1") != "0"
+                            # surface-model areas: buildings out, deeper zooms from that ground (see above).
+                            # 0 (BNGE_DEM_GROUND=0): the raw DSM -- where GLO-30 holds no building (Sarapul's
+                            # centre read 87-93 m across, flat) the filter only drags the ground into the
+                            # valley below (2026-11-26)
+    raw_countries = RAW_GROUND_COUNTRIES
+                            # countries (ISO codes) whose ground stays the raw DSM: the filter shaves a
+                            # smooth hillside there and digs a ravine (Sarapul, 2026-11-26). See above.
 
     # mem_tiles: decoded float32 512² tiles kept in memory (1 MB each; 512 per docs/V1_2_DESIGN.md §4.3).
     # fetcher: the server's netfetch.Fetcher (shared rate limits); None = a Fetcher of its own.
@@ -310,6 +352,7 @@ class Dem:
         self._lru = OrderedDict()       # (z, x, y) -> float32 [TILE, TILE]
         self._inflight = {}             # (z, x, y) -> Future
         self._lock = threading.Lock()
+        self._raw_cache = {}            # z12 (x, y) -> whether its ground is the raw DSM (raw_countries)
         self.stats = Counter()          # updated from fetch threads; read via stats_snapshot()
         # (z, x, y) -> the provider that served the tile ("mapterhorn" / "aws-terrarium"; None: no
         # data, zeros), for the data credits (credits.py). A few bytes per tile ever loaded.
@@ -1149,7 +1192,10 @@ class Dem:
         # its bias, BNE_HRDEM_NEAR's whole HRDEM. Their tiles apart: off, the mirror's tiles as before)
         hk += ("b" if getattr(self, "lidarbc", None) is not None else "") + \
             ("n" if getattr(self, "hrdem_near", HRDEM_NEAR) else "")
-        return os.path.join(self.cache_dir, "decoded", f"v{DECODED_VERSION}", f"g{int(self.ground_filter)}{hk}", str(z),
+        # (sSLOPE_K: the ground filter's slope term, BNGE_DEM_GROUND_SLOPE_K -- a decoded ground tile depends on it)
+        return os.path.join(self.cache_dir, "decoded", f"v{DECODED_VERSION}",
+                            f"g{int(self.ground_filter)}{hk}s{dsmground.SLOPE_K:g}"
+                            + (f"r{'-'.join(sorted(self.raw_countries))}" if self.raw_countries else ""), str(z),
                             str(x), f"{y}{'.f32z' if MIRROR_ZSTD else '.npy'}")
 
     def _mirror_get(self, key, readback=False):
@@ -1428,8 +1474,24 @@ class Dem:
             return np.zeros((TILE, TILE), np.float32)
         return self._decode(MAPTERHORN, GLOBAL_ZOOM, x, y, data)
 
+    def _raw_ground(self, x, y):
+        """True where z12 tile (x, y) keeps the raw DSM: its country is in Dem.raw_countries (the filter shaves a
+        smooth hillside there and digs a ravine -- Sarapul, 2026-11-26). Cached per tile; False without the
+        border data (country_at returns None) or when the rule is off."""
+        if not self.raw_countries:
+            return False
+        hit = self._raw_cache.get((x, y))
+        if hit is None:
+            lat, lon = tile_lat_lon(x, y)
+            hit = country_at(lat, lon) in self.raw_countries
+            self._raw_cache[(x, y)] = hit
+        return hit
+
     def _ground12(self, x, y, a):
         """z12 tile (x, y) (elevations a) with the surface objects taken out, its neighbours as context."""
+        if self._raw_ground(x, y):
+            self._count("dem:ground12raw")
+            return np.ascontiguousarray(a)
         m = GROUND_MARGIN
         n12 = 2 ** GLOBAL_ZOOM
         self._wait(self._ahead([(GLOBAL_ZOOM, (x + dx) % n12, y + dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
