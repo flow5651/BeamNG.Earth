@@ -6285,6 +6285,7 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
     far from its bare bbox floor just gets flagged (could be legitimate: a bridge deck over a riverbed, an
     elevated plaza), not dropped - rejecting on a threshold here would risk eating an author's own real,
     intentionally elevated geometry."""
+    import foundation as foundationmod
     import logging
     import os
     import threedmr
@@ -6301,6 +6302,7 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
     tex_vfs_dir = vfs_dir.rsplit("/", 1)[0] + "/threedmr_cache"
     log.info("3dmr: baking %d custom model(s) in tile", len(custom))
     entries, radii = [], []
+    viewer_mats = []                # (the page's copy of these materials: written once after the loop)
     for c in custom:
         cid = c["id"]
         try:
@@ -6335,6 +6337,35 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
                 np.array([c["xy"][0]]), np.array([c["xy"][1]]), np.zeros(1)
             )
             gz = float(np.asarray(ground(la, lo), np.float64)[0])
+            # (the foundation: the house is set on top of the highest ground under its footprint, and the
+            # plinth is carried down to the lowest ground under and just around it, so a slope leaves no
+            # void under a hanging house. A user's report, 2026-11-27: a Sarapul house was bedded on the
+            # ground under its centre, so it hung over the lower side with nothing under it.)
+            fnd = None
+            if not is_bridge and len(pos):
+                try:
+                    outline = foundationmod.outline(_centred(pos))
+                    if len(outline) >= 3:
+
+                        def _ground_at_xy(x, y, _c=c):
+                            g_la, g_lo, _ = frame.enu_to_geodetic(
+                                np.array([_c["xy"][0] + x]), np.array([_c["xy"][1] + y]), np.zeros(1)
+                            )
+                            return float(np.asarray(ground(g_la, g_lo), np.float64)[0])
+
+                        # (the floor sits on the highest ground under the footprint; the skirt's foot reaches
+                        # the lowest, under it and just beyond the walls - a site's levelling leaves a pad
+                        # whose terrain falls away at its edge, and the skirt has to reach that ramp too)
+                        z_floor, z_low_in = foundationmod.ground_range(_ground_at_xy, outline, gz)
+                        _, z_low_out = foundationmod.ground_range(
+                            _ground_at_xy, foundationmod.dilate(outline, foundationmod.PROBE_MARGIN_M), gz
+                        )
+                        z_low = min(z_low_in, z_low_out)
+                        if (z_floor - 0.2) - z_low >= foundationmod.MIN_DROP_M:
+                            gz = z_floor
+                            fnd = (outline, z_low)
+                except Exception:          # (a plinth is a nicety: the model itself must still be baked)
+                    log.warning("3dmr model %s: foundation footprint failed", cid, exc_info=True)
             tilt = surf = None
             if is_bridge:
                 # the road over it is the model's: its deck traced (threedmr.bridge_deck_surface, in the frame
@@ -6418,10 +6449,28 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
                         user_dir, material, texture_vfs, factor, has_alpha, alpha_cutoff,
                         double_sided=double_sided,
                     )
+                    viewer_mats.append((material, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided))
                 entry = {"shape": f"{vfs_dir}/{sec['shape']}", "pos": pos_xy}
                 if plate is not None:
                     entry["col"] = False    # (drawn only: the car is carried by its deck slab)
                 entries.append(entry)
+            if fnd is not None:            # (the plinth: a plain-colour .cdae beside the model's own)
+                try:
+                    fw = foundationmod.write(
+                        out_dir, cid, fnd[0],
+                        gz - 0.2 + foundationmod.TOP_OVERLAP_M, fnd[1] - foundationmod.BOTTOM_MARGIN_M,
+                    )
+                    if fw is not None:
+                        threedmr.update_materials(
+                            user_dir, fw["material"], None, list(foundationmod.COLOR_RGB),
+                            double_sided=True,
+                        )
+                        viewer_mats.append(
+                            (fw["material"], None, list(foundationmod.COLOR_RGB), False, None, True)
+                        )
+                        entries.append({"shape": f"{vfs_dir}/{fw['shape']}", "pos": pos_xy, "col": False})
+                except Exception:              # (a plinth is a nicety: never lose the model over one)
+                    log.warning("3dmr model %s: foundation failed", cid, exc_info=True)
             if plate is not None:
                 entries.append({"shape": f"{vfs_dir}/{plate['shape']}", "pos": pos_xy})
                 log.info(
@@ -6455,6 +6504,9 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
 
             revisit.fault()
             log.warning("3dmr model %s failed", cid, exc_info=True)
+    # (the page's own copy of the models' materials: the game's file sits under the mod folder, which the page
+    # need not have - native/viewer/web/materials.js reads this one from /data/threedmr_cache/ next to the textures)
+    threedmr.write_viewer_materials(cache_dir, viewer_mats)
     return entries, radii, []
 
 

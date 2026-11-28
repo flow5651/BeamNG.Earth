@@ -1423,9 +1423,13 @@ class CustomModelSuppressionTest(unittest.TestCase):
     def test_split_sections_each_get_an_entry_and_their_materials_updated(self):
         # a model too big for Torque's 16-bit IBO comes back from write_model with "sections": every section
         # must land its own {"shape", "pos"} entry (same pos) and have its own materials registered, while
-        # the suppression radius stays a single one, measured off the model's own full (pre-split) bbox
+        # the suppression radius stays a single one, measured off the model's own full (pre-split) bbox. Every
+        # material also goes into the page's own copy of the file (threedmr.write_viewer_materials), beside the
+        # textures: native/viewer/web/materials.js draws the models from there.
         custom = [{"id": 8, "xy": (10.0, 10.0)}]
         ground = lambda la, lo: np.zeros(np.shape(la))
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
         section0 = {"shape": "threedmr_8.cdae", "texture": "threedmr_8.png", "material": "threedmr_8",
                    "has_alpha": False, "alpha_cutoff": None}
         section1 = {"shape": "threedmr_8_s1.cdae", "textures": ["threedmr_8_s1_0.png"],
@@ -1436,13 +1440,21 @@ class CustomModelSuppressionTest(unittest.TestCase):
              mock.patch("threedmr.gltf_mesh", side_effect=lambda glb, model_id=None: self._gltf_mesh((569.0, 81.0))), \
              mock.patch("threedmr.write_model", return_value=write_result), \
              mock.patch("threedmr.update_materials", side_effect=lambda *a, **k: updated.append(a[1])):
-            entries, radii, _b = bld._custom_tile_entries(self.f, custom, ground, "/tmp/s1", "/temp/beamngEarth/s1")
+            entries, radii, _b = bld._custom_tile_entries(self.f, custom, ground, os.path.join(root, "s1"),
+                                                          "/temp/beamngEarth/s1")
         self.assertEqual([e["shape"] for e in entries],
                         ["/temp/beamngEarth/s1/threedmr_8.cdae", "/temp/beamngEarth/s1/threedmr_8_s1.cdae"])
         self.assertEqual(entries[0]["pos"], entries[1]["pos"], "every section placed at the same pos")
         self.assertEqual(updated, ["threedmr_8", "threedmr_8_s1_0"], "both sections' materials registered")
         self.assertEqual(len(radii), 1, "one suppression radius for the whole model, not per section")
         self.assertAlmostEqual(radii[0][3], bld.SUPPRESS_MAX_M, delta=0.01)
+        with open(os.path.join(root, "threedmr_cache", threedmr.MATERIALS_FILE)) as f:
+            viewer = json.load(f)
+        self.assertEqual(set(viewer), {"threedmr_8", "threedmr_8_s1_0"}, "the page's own copy has both sections")
+        self.assertEqual(viewer["threedmr_8"]["Stages"][0]["colorMap"],
+                         "/temp/beamngEarth/threedmr_cache/threedmr_8.png")
+        self.assertEqual(viewer["threedmr_8_s1_0"]["Stages"][0]["colorMap"],
+                         "/temp/beamngEarth/threedmr_cache/threedmr_8_s1_0.png")
 
     def test_override_yaw_forces_rotation_without_osm_lookup(self):
         # id 22 (Dragon Bridge)'s POSITION_OVERRIDES entry carries a forced yaw - _custom_tile_entries must
