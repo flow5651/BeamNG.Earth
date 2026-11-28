@@ -6,7 +6,10 @@
 //!     with its compiled .cdae).
 //!   - textures: the mod folder, then the content zips, as the engine resolves a material's texture path: the path
 //!     itself, its `.link` (a JSON {path} redirect: the level zips' links into `content/assets`), and the same with
-//!     the extension `.dds` (the materials name `.png` files the game ships compressed as `.dds`).
+//!     the extension `.dds` (the materials name `.png` files the game ships compressed as `.dds`). The repository's
+//!     mod folder keeps no generated DDS (install.py makes them on the player's computer from mod/texture_sources),
+//!     so a colour map not found above is drawn from its lossless source (texture_sources/textures.json, a WebP the
+//!     page decodes): without it the material would stay at its white base colour factor.
 //!
 //! The content zips: `content/art_shapes.zip`, `content/levels/<level>.zip`, `content/assets/materials/*.zip`,
 //! `content/assets/meshes.zip`, `content/assets/textures.zip`.
@@ -167,9 +170,41 @@ fn content_type(path: &str) -> &'static str {
         "image/png"
     } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
         "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
     } else {
         "application/octet-stream"
     }
+}
+
+/// The mod's texture manifest (mod/texture_sources/textures.json): {DDS path in the mod, lowercased and without a
+/// leading slash -> its lossless source under mod/texture_sources} (modtextures.py encodes each source into the DDS
+/// at install time). Only a colour map (`role` "color") is kept: a normal / roughness DDS's source is the colour map
+/// it is computed from (its `derive`), which would be wrong to draw as that map.
+fn parse_sources(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(Value::Object(tex)) = serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("textures").cloned())
+    else {
+        return out;
+    };
+    for (dds, e) in tex {
+        if e.get("role").and_then(Value::as_str) == Some("color") {
+            if let Some(s) = e.get("source").and_then(Value::as_str) {
+                out.insert(dds.to_ascii_lowercase(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// parse_sources of this repository's manifest (read once; {} without one).
+fn mod_sources(repo: &Path) -> &'static HashMap<String, String> {
+    static SOURCES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    SOURCES.get_or_init(|| {
+        std::fs::read_to_string(repo.join("mod").join("texture_sources").join("textures.json"))
+            .map(|t| parse_sources(&t))
+            .unwrap_or_default()
+    })
 }
 
 /// The file's bytes, where they came from and its content type.
@@ -182,6 +217,19 @@ fn find(app: &App, rel: &str) -> Result<(Vec<u8>, String, &'static str), (Status
             let m = safe_join(&app.cfg.mod_dir, &c).ok_or_else(bad)?;
             if let Ok(b) = std::fs::read(&m) {
                 return Ok((b, "mod".into(), content_type(&c.to_ascii_lowercase())));
+            }
+        }
+        // the mod's textures made on the player's computer (install.py, modtextures.py): the repository's mod folder
+        // keeps only their lossless sources, so a colour map still missing (the European pavements' and the like) is
+        // served from mod/texture_sources, a WebP the page decodes; without it the material stayed white.
+        let src_root = app.cfg.repo_dir.join("mod").join("texture_sources");
+        for key in std::iter::once(lower.clone()).chain(as_dds(&lower)) {
+            let key = key.trim_start_matches('/').to_string();
+            let Some(src) = mod_sources(&app.cfg.repo_dir).get(&key) else { continue };
+            if let Some(p) = safe_join(&src_root, src) {
+                if let Ok(b) = std::fs::read(&p) {
+                    return Ok((b, "mod-src".into(), content_type(&src.to_ascii_lowercase())));
+                }
             }
         }
         let Some(game) = &app.cfg.game_dir else {
@@ -427,5 +475,19 @@ mod tests {
     fn dds_swap() {
         assert_eq!(as_dds("/a/t_b.color.png").as_deref(), Some("/a/t_b.color.dds"));
         assert_eq!(as_dds("/a/t.dds"), None);
+    }
+
+    #[test]
+    fn texture_sources() {
+        // a colour map keeps its source; a normal / roughness map (computed from a colour map) is left out
+        let m = parse_sources(
+            r#"{"textures": {
+                "levels/x/eu_surfaces/pavers.color.dds": {"source": "levels/x/eu_surfaces/pavers.color.webp", "format": "BC7_SRGB", "role": "color"},
+                "levels/x/pavers.normal.dds": {"source": "levels/x/pavers_b.color.webp", "format": "BC5", "role": "normal"},
+                "levels/x/pavers.data.dds": {"source": "levels/x/pavers_b.color.webp", "format": "BC4", "role": "data"}}}"#,
+        );
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("levels/x/eu_surfaces/pavers.color.dds").map(String::as_str),
+                   Some("levels/x/eu_surfaces/pavers.color.webp"));
     }
 }

@@ -45,7 +45,11 @@ Every shape's material names get the game's own materials (`web/materials.js`, `
   following `.link` redirects (the level zips' links into `content/assets`) and finding a named `.png` as its
   `.dds`. The page decodes the DDS files as GPU-compressed textures: BC7 colour maps, BC5 normal maps, BC4 data maps
   and DXT1/3/5, from their mipmaps (at most 1024 px: the 2048 and 4096 px levels are left out to save GPU memory).
-  three.js r170 does not upload BC4, so each BC4 block is sent as a BC5 block with red and green the same.
+  three.js r170 does not upload BC4, so each BC4 block is sent as a BC5 block with red and green the same. The
+  repository's mod folder keeps no generated DDS (install.py makes them on the player's computer from
+  `mod/texture_sources`), so a colour map still missing is served from its lossless source
+  (`mod/texture_sources/textures.json`, a WebP the page decodes): without it the material stayed at its white base
+  colour factor.
 - **Shading:** three.js's PBR material from the definition's first stage: base colour factor and map, vertex
   colours (`vertColor`: the buildings' facade tint), normal, roughness, metallic and ambient occlusion maps and
   factors, the opacity map with `alphaTest` / `alphaRef` (with alpha-to-coverage) or `translucent` (its blend op and
