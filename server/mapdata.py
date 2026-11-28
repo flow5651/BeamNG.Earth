@@ -175,6 +175,10 @@ THEME_OF = {name: spec["theme"] for name, spec in overture.LAYERS.items()}
 
 def _source(layer, release):
     if layer in VECTOR_LAYERS:
+        if layer == "roads":
+            import yandexroads
+            if yandexroads.ON:
+                return "yandex", yandexroads.RELEASE
         return "overture", release
     if layer == "landcover":
         return "worldcover", maprasters.WORLDCOVER_RELEASE
@@ -365,6 +369,12 @@ class MapData:
         # our prebaked input tiles (bnwt.py, BNGE_BNWT_URL) for the layers they hold: the cell its source gives, bit for
         # bit (same file, same keys), one range read for a block of cells
         self.bnwt = bnwt.Reader(self.raw_dir, self.fetcher, release) if bnwt.enabled() else None
+        # our map-data server served as OSM tiles (yandexroads.py, BNE_MAP_SERVER): the roads layer's source
+        # in place of Overture + OSM; off (None) elsewhere
+        import yandexroads
+        if yandexroads.ON:
+            yandexroads.register_policy()
+        self.yandexroads = yandexroads.Reader(self.raw_dir, self.fetcher) if yandexroads.ON else None
         import picnicsource            # (OSM picnic tables: Overture's picnic_table class is unpopulated)
         self.picnic_osm = picnicsource.Source(self.overture, self.fetcher)
         import billboardsource         # (OSM billboards: Overture does not keep advertising=billboard)
@@ -710,7 +720,7 @@ class MapData:
         """The cell layer's file. A layer from Overture's tiles has a folder of its own (overture-pmt<FORMAT>): the
         parquet cells (parquet=True: where the parquet path keeps them) are never read for it, nor written over."""
         source, release = _source(layer, self.release)
-        if not parquet and MapData._pmt(self, layer):
+        if not parquet and source == "overture" and MapData._pmt(self, layer):
             source = f"overture-pmt{pmtiles.FORMAT}"
         lv = LAYER_VERSIONS.get(layer)
         name = layer if lv is None else f"{layer}.{lv}"
@@ -830,6 +840,8 @@ class MapData:
 
     def _build(self, key, layer, kind):
         """(content arrays, provenance record or None) of one layer, from the sources."""
+        if layer == "roads" and getattr(self, "yandexroads", None) is not None:
+            return self._build_yandex_roads(key, kind)
         if layer in VECTOR_LAYERS:
             # the roads' OpenStreetMap tags are read alongside Overture's (each half a fresh cell's wait)
             osm = self._osm_pool().submit(self._osm_cell, key, kind) if layer == "roads" else None
@@ -887,6 +899,18 @@ class MapData:
             prov = dict(CANOPY, files=r.files) if r is not None else None
             if bc_files:
                 prov = dict(LIDAR_CANOPY, files=r.files, also=CANOPY["id"])
+        arrays["provenance"] = np.array(json.dumps(prov, sort_keys=True))
+        return arrays
+
+    def _build_yandex_roads(self, key, kind):
+        """The roads layer from our map-data server (yandexroads.py, BNE_MAP_SERVER): the cell's OSM tile as
+        the roads Features. No Overture and no OSM tags: the tile already carries class/oneway/width/sidewalk."""
+        import yandexroads
+        feats = self.yandexroads.query(key, kind)
+        ox, oy = mapcells.owner(feats.attrs.get("cx", np.zeros(0)), feats.attrs.get("cy", np.zeros(0)), key.z)
+        feats.own = (ox == key.x) & (oy == key.y)
+        arrays = _layer_arrays(feats)
+        prov = dict(yandexroads.PROVENANCE) if len(feats) else None
         arrays["provenance"] = np.array(json.dumps(prov, sort_keys=True))
         return arrays
 

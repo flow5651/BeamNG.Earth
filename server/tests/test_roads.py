@@ -205,6 +205,16 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(s[4][:2], (roads.STYLE["track"][0], "gravel"))
         self.assertIsNone(s[5], "bridge flag left out")
 
+    def test_walkways_build_only_from_our_yandex_roads(self):
+        f = features([[(0, 0), (10, 0)]] * 4, ["footway", "footway", "steps", "path"])
+        f.attrs["src_dataset"] = np.array(["yandex", "OpenStreetMap", "yandex", "yandex"])
+        s = roads.road_specs(f)
+        self.assertEqual(s[0].cls, "footway")
+        self.assertEqual((s[0].width, s[0].kind), (roads.STYLE["footway"][0], "paved"))
+        self.assertIsNone(s[1], "another source's footway stays left out")
+        self.assertEqual((s[2].cls, s[2].kind), ("steps", "paved"))
+        self.assertEqual((s[3].cls, s[3].kind), ("path", "dirt"), "a park path is a dirt track unless mapped paved")
+
     def test_carriageway_parking_and_strips(self):
         res = roads.STYLE["residential"][0]
         self.assertEqual(roads.carriageway("residential", "paved", True), res + 2 * roads.PARKING_M, "city street: parking")

@@ -74,8 +74,9 @@ SIDE_PENALTY = 4.0      # a tile off the path counts this many times its sideway
 # a U-turn: the ground right round the car is never left to the tree's chances)
 INSURE_M = TILE / 2
 
-# class -> (width m, paved by default). Classes not here (footway, path, steps, cycleway, ...) are
-# left out for now.
+# class -> (width m, paved by default). Walkways (footway, path, steps, pedestrian) are here but build only from our
+# own map-data server (_spec_inputs, the server's rows tag src_dataset "yandex"); any other source's footways are left
+# out.
 STYLE = {
     "motorway": (11.0, True), "trunk": (9.0, True), "primary": (8.0, True), "secondary": (7.5, True),
     "tertiary": (6.5, True), "residential": (6.0, True), "living_street": (5.0, True),
@@ -92,7 +93,17 @@ STYLE = {
     # not in the AI's graph (navgraph.DRIVE). Warren Street's filtered block in London was bare ground between the
     # houses (the user's report 2026-11-12)
     "cycleway": (5.0, True),
+    # Walkways our map-data server serves (yandexroads.py, BNE_MAP_SERVER): sidewalks (footway), park paths (path),
+    # stairs (steps) and pedestrian streets. Drawn as narrow ways of their own, not folded into a carriageway;
+    # navgraph.DRIVE does not list them (the AI never drives them) and grading knows them (WALK_SPAN_CLASSES). A
+    # path is a park track's surface, the rest are paved. _spec_inputs leaves these classes to rows from that source
+    # only (src_dataset "yandex"): Overture's own footways stay left out as before.
+    "footway": (1.8, True), "pedestrian": (3.0, True), "steps": (1.6, True), "path": (1.5, False),
 }
+# Walkways (STYLE's footway / path / steps / pedestrian): built only from our map-data server served as OSM
+# (yandexroads.py, whose rows carry src_dataset "yandex"), see _spec_inputs. Overture's transport segments with these
+# classes stay left out, as they were before.
+WALK_CLASSES = {"footway", "path", "steps", "pedestrian"}
 PAVED = {"paved", "asphalt", "concrete", "metal", "wood", "tar", "bitumen"}
 COBBLE = {"paving_stones", "sett", "cobblestone", "unhewn_cobblestone", "bricks",   # Overture: "paving_stones"
           "interlocking", "paver", "paver_blocks"}      # (South Asia's names, PR #146)
@@ -297,7 +308,9 @@ EDGE_STRIP_M = 1.0
 # County PA, 20 tertiary 6.4 m and 20 secondary 6.7 m against 8.5 and 9.5 drawn; NAIP, El Paso County CO, tertiary 7.2;
 # 2026-10-28, the user: "compare against high res satellite photos"): no strips on tertiary and unclassified roads,
 # narrow ones on secondaries
-EDGE_STRIP_CLASS_M = {"tertiary": 0.0, "unclassified": 0.0, "secondary": 0.25}
+EDGE_STRIP_CLASS_M = {"tertiary": 0.0, "unclassified": 0.0, "secondary": 0.25,
+                      # walkways (roads.WALK_CLASSES): a side is not a carriageway's strip
+                      "footway": 0.0, "path": 0.0, "steps": 0.0, "pedestrian": 0.0}
 URBAN_CLASS = 50                # ESA WorldCover "built-up"
 URBAN_SAMPLE_M = 20.0          # uniform arc-length samples; OSM vertex density must not decide road treatment
 URBAN_SHARE = 0.5               # a road is urban when this share of its distance samples is built-up ...
@@ -3601,6 +3614,14 @@ def _spec_inputs(feats):
     sub = a.get("subtype")
     road = np.ones(n, bool) if sub is None else np.fromiter((str(v) == "road" for v in sub.tolist()), bool, n)
     elig = road & (cls >= 0) & ~np.asarray(unbuilt_mask(feats), bool)
+    # Walkways build only from our map-data server (yandexroads.py tags its rows src_dataset "yandex"): another
+    # source's footway / path / steps / pedestrian (Overture's transport segments) stays left out, as it was before.
+    walk = np.fromiter((c in WALK_CLASSES for c in cls_s), bool, n)
+    if walk.any():
+        src = a.get("src_dataset")
+        ours = np.zeros(n, bool) if src is None else np.fromiter(
+            (str(v) == "yandex" for v in src.tolist()), bool, n)
+        elig &= ~walk | ours
     has_w, wv = _rule_cols(rules.get("width"), n)
     has_ow, owv = _rule_cols(rules.get("oneway"), n)
     has_k, kv = _rule_cols(rules.get("max_speed_kmh"), n)
