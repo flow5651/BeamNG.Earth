@@ -41,7 +41,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "yandex-1"        # bump when the mapping below changes (the cache folder is per release)
+RELEASE = "yandex-2"        # bump when the mapping below or the server's output changes (the cache folder is per release)
 PROVENANCE = {
     "id": "yandex:transportation",
     "name": "The project's own map-data server (road model)",
