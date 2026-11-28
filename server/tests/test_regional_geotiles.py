@@ -196,6 +196,22 @@ class NativePaletteTest(unittest.TestCase):
             self.assertTrue(len(slab))
             self.assertTrue(contains_points(outline, slab.mean(axis=1)).all())
 
+    def test_an_untagged_walk_is_paving_slabs(self):
+        """A European walk with no surface of its own (an inferred street edge, our map-data server's sidewalk whose
+        way carries no surface tag) is paving slabs, not the plain asphalt walk; an explicit surface still wins."""
+        curb = np.array([[0., 0., 0.], [8., 0., 0.]])
+        out = np.tile([0., 1.], (2, 1))
+
+        def materials(surface):
+            b = sidewalks.Builder((0., 0., 0.))
+            b.add_run(curb, out, 1.2, europe=True, surface=surface)
+            _, _, _, M = b.arrays()
+            return {int(m) for m in np.unique(M)}
+
+        self.assertIn(sidewalks.EU_SLAB["pavers"], materials(None))
+        self.assertNotIn(sidewalks.EU_SLAB["asphalt"], materials(None))
+        self.assertIn(sidewalks.EU_SLAB["asphalt"], materials("asphalt"))
+
     def test_low_sidewalk_end_descends_in_the_visual_and_collision_mesh(self):
         def ground(x, y):
             return .015 * x + .01 * y
@@ -223,7 +239,7 @@ class NativePaletteTest(unittest.TestCase):
         a, b = plain.arrays(), mixed.arrays()
         np.testing.assert_array_equal(a[0], b[0])
         np.testing.assert_array_equal(a[1], b[1])
-        self.assertEqual(set(b[3]), {0, 1, 2, 3, 4, 5, 6})
+        self.assertEqual(set(b[3]), {0, 1, 2, 3, 4, sidewalks.EU_SLAB["pavers"], 6})
         for aa, bb in zip(plain.col.arrays(), mixed.col.arrays()):
             np.testing.assert_array_equal(aa, bb)
         # The native tactile pads and brick slabs keep their UVs, including shared vertices.

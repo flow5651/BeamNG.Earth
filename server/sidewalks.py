@@ -390,7 +390,11 @@ class Builder:
                     else:
                         repeat = BRICK_REPEAT_M if surface == "brick" else 2.
                         UV[slab] = (P[slab, :2] + self.origin[:2]) / repeat
-                    drawn = P, T, UV, np.take((4, EU_SLAB.get(surface, 5), 6, 3), M)
+                    # A walk with no surface of its own (an inferred street edge, our map-data server's sidewalk
+                    # whose way carries no surface tag) is paving slabs, not the plain asphalt walk: the user's
+                    # 2026-11-28 request for the real paving-tile material on sidewalks. An explicit surface
+                    # (asphalt, gravel, brick, ...) still wins.
+                    drawn = P, T, UV, np.take((4, EU_SLAB.get(surface, EU_SLAB["pavers"]), 6, 3), M)
                 if mat:                      # an island's apron or planting: its slab in its own material (plan 038)
                     P, T, UV, M = drawn
                     if mat in PLANTINGS:         # (planar UVs: a planting is no row of pavers)

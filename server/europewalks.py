@@ -8,7 +8,7 @@ from typing import NamedTuple
 import numpy as np
 import dmath
 
-VERSION = "european-street-edges-v3"
+VERSION = "european-street-edges-v4"
 STREETS = {"primary", "secondary", "tertiary", "unclassified", "residential", "living_street"}
 VILLAGE_WIDTH = dict(primary=6.1, secondary=5.8, tertiary=5.2, unclassified=4.9,
                      residential=4.6, living_street=4.0)
@@ -27,6 +27,7 @@ PALETTES = {
     "PL": ("pavers", "slabs", "pavers_mixed", "pavers_mixed"),
     "PT": ("stone", "stone", "slabs", "pavers", "light_asphalt"),
     "RO": ("pavers", "pavers", "pavers", "concrete", "light_asphalt", "asphalt"),
+    "RU": ("pavers", "slabs", "pavers", "concrete", "light_asphalt"),
 }
 MAPPED_SURFACE = {
     "asphalt": "asphalt", "chipseal": "light_asphalt", "concrete": "concrete",
@@ -245,7 +246,7 @@ def mapped_walk(feats, i):
         width = roads._rule_value(feats.rules.get("width"), i)
     width = float(width) if width is not None and .55 <= float(width) <= 12. else 1.4
     raw = str(roads._surface_value(feats, i) or "").strip().lower()
-    surface = MAPPED_SURFACE.get(raw, MAPPED_SURFACE.get(roads.surface_token(raw), "light_asphalt"))
+    surface = MAPPED_SURFACE.get(raw, MAPPED_SURFACE.get(roads.surface_token(raw), "pavers"))
     return Walk(width, .2, .035, surface)
 
 
