@@ -408,6 +408,10 @@ def code_key():
             for k in sorted(os.environ):                # (the build switches: BNE_*)
                 if k.startswith("BNE_") and k not in NOT_SWITCHES:
                     h.update(f"{k}={os.environ[k]}".encode())
+            # the shapes' bodies: cdae.PACKED (zstd, the game's own compressed shapes) or plain (BNGE_CDAE_PLAIN=1).
+            # The bytes differ, so a cache made with one packing must not be read with the other (the viewer's page
+            # decoder reads plain only; a compressed item would come back undecodable).
+            h.update(b"cdae=plain" if os.environ.get("BNGE_CDAE_PLAIN") == "1" else b"cdae=packed")
             import heightmap        # (the lighter ground's 2 m squares: road tiles drape on its lattice; 1 m keys as before)
             if heightmap.SQUARE != 1.0:
                 h.update(f"square={heightmap.SQUARE:g}".encode())
