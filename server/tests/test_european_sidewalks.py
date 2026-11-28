@@ -192,3 +192,29 @@ class EuropeanSidewalksTest(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(access["n"])[:, 0], 22.)
         self.assertGreaterEqual(access["n"][0][1], 3.)
         self.assertGreaterEqual(access["n"][-1][1], 5.8)
+
+
+class OurServerWalksWithoutEuropeanProfilesTest(unittest.TestCase):
+    """Our map-data server's own walkways keep their surface without BNE_EU_ROAD_DETAILS: the surface is data from
+    the server, not part of the European street-edge scenery."""
+
+    def setUp(self):
+        flags = mock.patch.dict(os.environ, {"BNE_EU_ROAD_DETAILS": "off"})
+        flags.start()
+        self.addCleanup(flags.stop)
+        country = mock.patch.object(europewalks, "country_for", lambda lon, lat: "RU")
+        country.start()
+        self.addCleanup(country.stop)
+
+    def test_a_sidewalk_from_our_server_is_paved_with_its_surface(self):
+        with mock.patch.multiple(test_roads, LAT=LAT, LON=LON, M_LAT=M_LAT, M_LON=M_LON):
+            feats = test_roads.features([[(20, 100), (175, 100)], [(20, 105), (175, 105)]],
+                                        ["secondary", "footway"], surfaces=[(1, "paving_stones")],
+                                        widths=[(0, 7.), (1, 1.2)])
+        feats.attrs["src_dataset"] = np.array(["yandex", "yandex"])
+        feats.attrs["subclass"] = np.array(["", "sidewalk"])
+        walks = []
+        roads.build_tile(geodesy.EnuFrame(LAT, LON), 0, 0, [feats], test_roads.flat, urban_fn=town, walks=walks)
+        mapped = [w for w in walks if w.get("mapped")]
+        self.assertTrue(mapped)
+        self.assertTrue(all(w["surface"] == "pavers" and w["europe"] for w in mapped))

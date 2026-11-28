@@ -3695,6 +3695,20 @@ def _spec_inputs(feats):
                 name[i] = codes.setdefault(nm, len(codes))
     po, ro, co = (np.ascontiguousarray(x, np.int64) for x in (feats.part_off, feats.ring_off, feats.coord_off))
     ll = np.ascontiguousarray(feats.lonlat, np.float64).reshape(-1, 2)
+    # A mapped sidewalk from our map-data server (highway=footway + footway=sidewalk) is drawn as the sidewalk
+    # profile with its surface (build_tile's mapped_walks), not as a narrow carriageway strip: leave it out of the
+    # carriageways once the regional borders let it be mapped. Paths, steps and other walkways keep their strips.
+    if walk.any():
+        sub_t, subs = rules.get("subclass"), a.get("subclass")
+        for i in np.flatnonzero(walk & ours).tolist():
+            if cls_s[i] not in ("footway", "pedestrian"):
+                continue
+            sub = str(subs[i]) if subs is not None and i < len(subs) else _rule_value(sub_t, i)
+            if sub != "sidewalk":
+                continue
+            p0, p1 = co[ro[po[i]]], co[ro[po[i + 1]]]
+            if p1 > p0 and europewalks.country_for(*ll[p0 + (p1 - p0) // 2]) is not None:
+                elig[i] = False
     eu = np.zeros(n, bool)
     if europewalks.enabled():
         for i in np.flatnonzero(cls == pos.get("tertiary", -2)).tolist():
@@ -11571,7 +11585,12 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                       pts, lon) for fid, sp, pts, lon in roads]
     mapped_walks = []
     european_walks = walks is not None and europewalks.enabled()
-    if european_walks:
+    # Our map-data server's walkways (yandexroads.py, BNE_MAP_SERVER) carry their own surface: map them as the
+    # sidewalk profile with that surface even when the European street-edge profiles are off. Only the surface-aware
+    # mapped walks are widened this way; the profile, palette and street widths stay behind BNE_EU_ROAD_DETAILS.
+    ours = any(f is not None and "yandex" in set(map(str, f.attrs.get("src_dataset", ())))
+               for f in (cells or ()))
+    if european_walks or (walks is not None and ours):
         # Use only the drawable parts to replace inferred paths.
         for fid, line, style in europewalks.mapped_walks(frame, cells, near):
             clear = [(p[:, :2], sp.width / 2 + style.width / 2) for _, sp, p, _ in roads]
