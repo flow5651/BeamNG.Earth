@@ -64,8 +64,37 @@ export async function loadModMaterials() {
 }
 
 const defCache = new Map()     // lowercased name -> Promise<definition | null>
+
+// The baked models' own materials (threedmr_*, server/threedmr.py write_viewer_materials): earthd keeps
+// three_dmr.materials.json beside their textures (<user-dir>/temp/beamngEarth/threedmr_cache/, what the mod folder
+// holds for the game), served here through /data, so the page draws those models textured without the game installed.
+let threedmrDefs = null
+let threedmrLoadedAt = 0
+let threedmrInFlight = null
+const THREEDMR_TTL_MS = 2000
+function threedmrDefsOf() {
+  if (threedmrInFlight) return threedmrInFlight
+  if (threedmrDefs && Date.now() - threedmrLoadedAt < THREEDMR_TTL_MS) return Promise.resolve(threedmrDefs)
+  threedmrInFlight = fetch('/data/threedmr_cache/three_dmr.materials.json', { cache: 'no-store' })
+    .then(r => (r.ok ? r.json() : {}))
+    .catch(() => threedmrDefs || {})
+    .then(d => {
+      threedmrDefs = d && typeof d === 'object' ? d : {}
+      threedmrLoadedAt = Date.now()
+      threedmrInFlight = null
+      return threedmrDefs
+    })
+  return threedmrInFlight
+}
+async function threedmrDefinition(name) {
+  let d = await threedmrDefsOf()
+  if (!d[name]) { threedmrLoadedAt = 0; d = await threedmrDefsOf() }   // a model baked since the last look
+  return d[name] || null
+}
+
 function definition(name, near) {
   if (!name) return Promise.resolve(null)
+  if (name.startsWith('threedmr_')) return threedmrDefinition(name)
   if (modDefs[name]) return Promise.resolve(modDefs[name])
   const k = name.toLowerCase()
   let p = defCache.get(k)

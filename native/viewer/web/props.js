@@ -198,6 +198,67 @@ function marker(h) {
 const markerMat = new THREE.MeshLambertMaterial({ color: 0xff40ff })
 markerMat.userData.shared = true
 
+// The vegetation groups (vegetation.py GROUPS, trees.lua CATALOG): a shape the game has not compiled yet is drawn as a
+// simple plant or rock of the group's kind instead of the marker, so the page's trees read as trees without the game
+// installed (the marker is a debug stick). The geometry is built at the shape's catalog height (pick's h0) and the
+// item's own scale stretches it, exactly as a game shape would be.
+const VEG_KIND = {
+  deciduous: 'tree', oak_west: 'tree', mediterranean: 'tree', tropical: 'tree', poplar: 'tree', eucalyptus: 'tree',
+  deciduous_clump: 'tree', oak_west_clump: 'tree', mediterranean_clump: 'tree', eucalyptus_clump: 'tree',
+  conifer: 'conifer', pine_west: 'conifer', juniper: 'conifer', conifer_clump: 'conifer',
+  palm: 'palm',
+  shrub: 'shrub', desert_shrub: 'shrub', creosote: 'shrub', vine: 'shrub', tuft: 'shrub', fern: 'shrub',
+  rock: 'rock', desert_rock: 'rock', cliff: 'rock',
+  straw_n: 'straw', straw_s: 'straw', silage_n: 'straw', silage_s: 'straw',
+}
+const vegMats = {
+  trunk: new THREE.MeshLambertMaterial({ color: 0x6b4f32 }),
+  crown: new THREE.MeshLambertMaterial({ color: 0x3f6b34 }),
+  dark: new THREE.MeshLambertMaterial({ color: 0x33552b }),
+  rock: new THREE.MeshLambertMaterial({ color: 0x8a8578 }),
+  straw: new THREE.MeshLambertMaterial({ color: 0xb9a55f }),
+}
+for (const m of Object.values(vegMats)) m.userData.shared = true
+const vegGeom = new Map()
+function vegParts(group, h) {
+  const kind = VEG_KIND[group]
+  if (!kind) return null
+  const key = `${kind}|${h}`
+  let parts = vegGeom.get(key)
+  if (parts) return parts
+  const t = Math.max(0.3, h)
+  // (the local frame is the mod's: z up, yaw about z - a shape's own axes, stretched by pick's scale)
+  const trunk = (rc, rt, hh) => {
+    const g = new THREE.CylinderGeometry(rt, rc, hh, 6)
+    g.rotateX(Math.PI / 2)
+    g.translate(0, 0, hh / 2)
+    return g
+  }
+  const blob = (r, z, sz) => {
+    const g = new THREE.IcosahedronGeometry(r, 0)
+    if (sz) g.scale(1, 1, sz)
+    g.translate(0, 0, z)
+    return g
+  }
+  const cone = (r, hh, z) => {
+    const g = new THREE.ConeGeometry(r, hh, 7)
+    g.rotateX(Math.PI / 2)
+    g.translate(0, 0, z)
+    return g
+  }
+  if (kind === 'conifer') parts = [{ geometry: trunk(0.05 * t, 0.03 * t, 0.4 * t), materials: [vegMats.trunk] },
+    { geometry: cone(0.26 * t, 0.85 * t, 0.55 * t), materials: [vegMats.dark] }]
+  else if (kind === 'tree') parts = [{ geometry: trunk(0.05 * t, 0.03 * t, 0.5 * t), materials: [vegMats.trunk] },
+    { geometry: blob(0.34 * t, 0.72 * t, 0.95), materials: [vegMats.crown] }]
+  else if (kind === 'palm') parts = [{ geometry: trunk(0.045 * t, 0.025 * t, 0.95 * t), materials: [vegMats.trunk] },
+    { geometry: blob(0.3 * t, 0.98 * t, 0.55), materials: [vegMats.crown] }]
+  else if (kind === 'shrub') parts = [{ geometry: blob(0.45 * t, 0.3 * t, 0.75), materials: [vegMats.crown] }]
+  else if (kind === 'rock') parts = [{ geometry: blob(0.5 * t, 0.14 * t, 0.5), materials: [vegMats.rock] }]
+  else parts = [{ geometry: cone(0.2 * t, 0.7 * t, 0.35 * t), materials: [vegMats.straw] }]
+  vegGeom.set(key, parts)
+  return parts
+}
+
 export class Props {
   constructor(world, layers) {
     this.world = world
@@ -271,7 +332,8 @@ export class Props {
     for (const [s, e] of t.byShape) {
       this.shape(s).then(parts => {
         if (t.dropped) return
-        const list = parts || [{ geometry: marker(t.items[e.idx[0]].h0 || 1), materials: [markerMat], marker: true }]
+        const list = parts || vegParts(t.items[e.idx[0]].g, t.items[e.idx[0]].h0 || 1) ||
+          [{ geometry: marker(t.items[e.idx[0]].h0 || 1), materials: [markerMat], marker: true }]
         for (const p of list) {
           const m = new THREE.InstancedMesh(p.geometry, p.materials.length === 1 ? p.materials[0] : p.materials, e.idx.length)
           m.userData.kind = 'prop'

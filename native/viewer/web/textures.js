@@ -88,7 +88,11 @@ export function texture(path, srgb) {
   let p = cache.get(key)
   if (p) return p
   p = (async () => {
-    const r = await fetch(`/game${encodeURI(path)}`)
+    // (earthd's own files - a baked model's texture under /temp/beamngEarth/ - come through /data; game files /game)
+    const url = path.startsWith('/temp/beamngEarth/')
+      ? `/data/${encodeURI(path.slice('/temp/beamngEarth/'.length))}`
+      : `/game${encodeURI(path)}`
+    const r = await fetch(url)
     if (!r.ok) { textureStats.failed++; return null }
     const buf = await r.arrayBuffer()
     textureStats.bytes += buf.byteLength

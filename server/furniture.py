@@ -720,12 +720,8 @@ SIGN_KMH = (30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150)
 
 
 G_HYDRANT, G_BENCH, G_BIN = "hydrant", "bench", "bin"
-G_STREET_TREE = "deciduous"     # trees.lua's broadleaf group (the variant nearest each tree's height)
-STREET_TREE_CLASSES = {"residential", "tertiary", "secondary", "living_street"}
-STREET_TREE_SHARE = 0.5         # streets with a row of trees (hashed per street)
-STREET_TREE_SPACING = 11.0
-STREET_TREE_CURB_M = 0.9
-# no street tree with its trunk in a building's footprint or this near its wall: the map's sidewalk runs a metre or two
+G_STREET_TREE = "deciduous"     # trees.lua's broadleaf group: mapped street trees (pointobjects), kept off buildings
+# no such tree with its trunk in a building's footprint or this near its wall: the map's sidewalk runs a metre or two
 # into a rowhouse row where its street's line is off (Baltimore's Canton, 2026-10-31: a tree's crown through the roofs,
 # "floating trees" from the street; .claude/devtools/floattrees.py counts them)
 STREET_TREE_WALL_M = 1.0
@@ -1198,9 +1194,7 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
                 return bool(spec.urban)
             if context.tier == 0:
                 return False
-            if group == G_STREET_TREE:
-                weight = .25 * context.limited + .75 * context.urban
-            elif group == G_HYDRANT:
+            if group == G_HYDRANT:
                 weight = .5 * context.limited + .5 * context.urban
             else:  # residential streets get benches/bins only with local pedestrian commercial evidence
                 weight = .25 * context.limited * context.commercial + .75 * context.urban
@@ -1260,23 +1254,6 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
                 phase = _h01(fid, "phase") * spacing + (spacing / 2 if (both and side < 0) else 0.0)
                 if fid not in lamps_mapped:
                     put(G_LAMP, spacing, phase, LAMP_CURB_M, 9.0, lambda out: _yaw(-out[0], -out[1]))
-        if (development is not None or spec.urban) and spec.cls in STREET_TREE_CLASSES \
-                and _h01(fid, "trees") < STREET_TREE_SHARE:
-            # street trees in pits along the curb (the photos' dense streets have rows of them; the canopy
-            # model has few there): small broadleaves, both sides, clear of the junctions
-            tph = _h01(fid, side, "tph") * STREET_TREE_SPACING
-            for p, out, s_line in _stations(run, line, STREET_TREE_SPACING, tph, END_CLEAR_M + 4.0, side):
-                q = p[:2] - out * (w / 2 - STREET_TREE_CURB_M)
-                if _owns(box, q[0], q[1]):
-                    # (each tree's size, turn and rank keyed on its station along the road, not on where the anchor's
-                    # frame puts it: the same tree from every anchor, geotiles 2026-10-29)
-                    k = int(round((s_line - tph) / STREET_TREE_SPACING))
-                    if not decorated(G_STREET_TREE, p, out, k):
-                        continue
-                    h = 6.5 + 3.5 * _h01(fid, side, k, "th")
-                    rows.append([G_STREET_TREE, round(float(q[0]), 2), round(float(q[1]), 2), round(float(p[2] + curb_h), 2),
-                                 round(_h01(fid, side, k, "ty") * 360.0, 1), 1.0, round(h, 1),
-                                 round(_h01(fid, side, k, "tr"), 3)])
         if development is not None or spec.urban:
             # fire hydrants at the curb (US practice ~90-150 m apart), alternating sides
             put(G_HYDRANT, HYDRANT_SPACING, _h01(fid, "hyd") * HYDRANT_SPACING + (HYDRANT_SPACING / 2 if side < 0 else 0),

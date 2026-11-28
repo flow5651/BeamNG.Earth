@@ -58,7 +58,7 @@ TAG_KEY = "3dmr"
 API_URL = "https://3dmr.eu/api/model/{}"
 SEARCH_URL = "https://3dmr.eu/api/search/{lat:.6f}/{lon:.6f}/{range_m}"
 INFO_URL = "https://3dmr.eu/api/info/{id}"
-FEATURE_VERSION = 29  # what a baked model is made of: in the roads revisit-cache key and the model bridges' cached
+FEATURE_VERSION = 30  # what a baked model is made of: in the roads revisit-cache key and the model bridges' cached
 # decks (bridge_<id>_v<n>.json); bumped whenever a model is baked differently (the sections, the OSM yaw, the bridge
 # deck, the one-sided materials) or a tile with a model bridge is built differently round it (28: model_position's
 # new order - a tagged OSM way's own centroid, then buildings._custom_tile_entries' nearest-footprint level - can
@@ -2511,6 +2511,7 @@ def write_model(
     alpha_cutoff=None,
     tex_cache_dir=None,
     tilt=None,
+    support=True,
 ):
     """Write threedmr_<id>.cdae (and its texture(s)) into out_dir, atomically. positions are centered on the
     mesh's own bbox center first (glTFs are not origin-centered: some carry their original georeferenced
@@ -2553,7 +2554,12 @@ def write_model(
     diagnostic, not a hard failure - a legitimately elevated deck, e.g. a bridge or a viewing platform, is
     also a large support_dz).
 
-    tilt: bridge_tilt's lean of a model bridge (its deck's ends onto the ground roads), added after the bedding."""
+    tilt: bridge_tilt's lean of a model bridge (its deck's ends onto the ground roads), added after the bedding.
+
+    support: False beds the mesh on its bare z.min() instead of _support_z's support plane. _support_z skips
+    stray low vertices for buildings, but on a tree or a bush its densest layer is the crown, which would sink
+    the trunk (a 26 m pine by 12.5 m); point objects (server/pointobjects.py) bed on the floor, so they pass
+    support=False and get support_dz 0."""
     P = np.array(positions, np.float64).reshape(-1, 3)
     P[:, 0] -= (
         P[:, 0].min() + P[:, 0].max()
@@ -2566,7 +2572,7 @@ def write_model(
     P[:, 0] += offset_xy[0]
     P[:, 1] += offset_xy[1]
     zmin = float(P[:, 2].min())
-    support_z = _support_z(P[:, 2])
+    support_z = _support_z(P[:, 2]) if support else zmin
     support_dz = support_z - zmin
     P[:, 2] += (ground_z - 0.2) - support_z
     if tilt is not None:    # (a model bridge leaned onto its ground roads: bridge_tilt, in the centred frame)
@@ -2680,6 +2686,9 @@ def _dead_colormap(user_dir, stage0):
     return not os.path.exists(os.path.join(user_dir, color_map.lstrip("/")))
 
 
+_MOD_MISSING_LOGGED = False
+
+
 def update_materials(
     user_dir,
     material_name,
@@ -2705,11 +2714,13 @@ def update_materials(
     installed, logged) if the mod isn't there to write into."""
     mod_root = os.path.join(user_dir, *MOD_MATERIALS_REL[:3])
     if not os.path.isdir(mod_root):
-        log.warning(
-            "beamng_earth mod not installed under %s: skipped material %s",
-            user_dir,
-            material_name,
-        )
+        global _MOD_MISSING_LOGGED
+        if not _MOD_MISSING_LOGGED:
+            _MOD_MISSING_LOGGED = True
+            log.info(
+                "beamng_earth mod not installed under %s: the models' materials go to the page's copy only",
+                user_dir,
+            )
         return None
 
     materials_dir = os.path.join(user_dir, *MOD_MATERIALS_REL)
@@ -2790,3 +2801,49 @@ def _update_materials_file(path, user_dir, material_name, texture_vfs, factor, h
         f.write("\n")
     staging.replace(tmp, path)
     return None
+
+
+def write_viewer_materials(cache_root, specs):
+    """The page's own copy of the baked models' material definitions (native/viewer/web/materials.js reads
+    /data/threedmr_cache/three_dmr.materials.json, beside the models' textures): update_materials writes the game's
+    file under the mod folder, which the built-in page need not have installed. A whole tile's models go in one
+    read-modify-write (specs: [(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided)]); nothing
+    is written when every entry already matches. cache_root: the folder threedmr_cache sits in (_persistent_png_dir)."""
+    if not specs:
+        return
+    path = os.path.join(_persistent_png_dir(cache_root), MATERIALS_FILE)
+    with _materials_locked(path):
+        _write_viewer_materials_file(path, specs)
+
+
+def _write_viewer_materials_file(path, specs):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    changed = False
+    for material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided in specs:
+        stage0, translucency = _material_stage(texture_vfs, factor, has_alpha, alpha_cutoff)
+        entry = {
+            "name": material_name,
+            "mapTo": material_name,
+            "class": "Material",
+            "Stages": [stage0, {}, {}, {}],
+            "doubleSided": bool(double_sided),
+        }
+        if translucency is not None:
+            entry.update(translucency)
+        if data.get(material_name) != entry:
+            data[material_name] = entry
+            changed = True
+    if not changed:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = staging.tmp_for(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    staging.replace(tmp, path)

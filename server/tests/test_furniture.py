@@ -106,12 +106,10 @@ class LampTest(unittest.TestCase):
 
 
 class DevelopmentDecorationTest(unittest.TestCase):
-    OPTIONAL = {furniture.G_STREET_TREE, furniture.G_HYDRANT, furniture.G_BENCH, furniture.G_BIN}
+    OPTIONAL = {furniture.G_HYDRANT, furniture.G_BENCH, furniture.G_BIN}
 
     def street(self, urban=True):
-        # Select a street from the existing deterministic share that receives procedural trees.
-        fid = next(f"dev{k}" for k in range(100) if furniture._h01(f"dev{k}", "trees") < furniture.STREET_TREE_SHARE)
-        r = road(fid, "tertiary", urban, x1=2000.)
+        r = road("dev", "tertiary", urban, x1=2000.)
         walks = [wk for side in (1, -1) for wk in LampTest.walks(None, r, side)]
         return r, walks
 
@@ -140,8 +138,8 @@ class DevelopmentDecorationTest(unittest.TestCase):
                             np.testing.assert_array_equal(actual, expected)
 
     def test_without_a_context_the_town_rule(self):
-        """development None (a caller without it, or the tile's cells unreadable): street trees, hydrants, benches and
-        bins as before the context, on town streets only (merge of PR #670)."""
+        """development None (a caller without it, or the tile's cells unreadable): hydrants, benches and bins as
+        before the context, on town streets only (merge of PR #670)."""
         r, walks = self.street()
         town = furniture.place([r], walks, (0, 0, 512, 256), development=None)
         self.assertTrue({row[0] for row in town} & self.OPTIONAL, "a town street keeps its decoration")
@@ -178,13 +176,6 @@ class DevelopmentDecorationTest(unittest.TestCase):
             parts = furniture.place([r], walks, (0, 0, 256, 256), development=context)
             parts += furniture.place([r], walks, (256, 0, 512, 256), development=context)
             self.assertEqual(self.optional(whole), self.optional(parts))
-
-    def test_procedural_trees_still_respect_bridge_headroom(self):
-        r, walks = self.street()
-        deck = (np.array([[-400., 50., 5.], [2100., 50., 5.]]), 20.)
-        rows = furniture.place([r], walks, (0, 0, 512, 256), development=ConstantDevelopment(), decks=[deck])
-        self.assertNotIn(furniture.G_STREET_TREE, [row[0] for row in rows])
-        self.assertIn(furniture.G_HYDRANT, [row[0] for row in rows], "low decoration fits under the deck")
 
     def test_real_context_samples_shallow_storefronts_from_the_road_centre(self):
         import development

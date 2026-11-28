@@ -687,9 +687,15 @@ def ground(frame, la, lo, z):
 
 def plan_elev(la, lo):
     """The road plans' ground (PlanStore's elev): the DEM at grading.PROFILE_ZOOM with the tunnels' lids
-    (tunnellids), as earthd.Server._plan_elev."""
+    (tunnellids) and the flat areas the sites levelling makes (sitesground: a road or an aisle within a lot or a
+    building's yard is planned on that levelled ground, not on the raw DSM the grading would pull it back to),
+    as earthd.Server._plan_elev."""
     z = _s.dem.sample(la, lo, gradingmod.PROFILE_ZOOM)
-    return _s.lids.apply(la, lo, z) if getattr(_s, "lids", None) is not None else z
+    if getattr(_s, "lids", None) is not None:
+        z = _s.lids.apply(la, lo, z)
+    if getattr(_s, "sites", None) is not None:
+        z = _s.sites.apply(la, lo, z)
+    return z
 
 
 def veg_geo(aid, lat, lon, zoom, gx, gy, out_dir, vfs_dir, flat=False):
@@ -1193,6 +1199,7 @@ def _radar_key():
 def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks, lift, buildings, left_hand, mph, q,
                        gas_stations, buried, lamp_region, country=None, pole_profile=None, de_junctions=False, towns_on=False, wear=None):
     import hdroads
+    import pointobjects
     import revisit
     import threedmr
     de = ()                         # (the German junction signs on near Germany: the border data in use too)
@@ -1207,6 +1214,7 @@ def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks,
                     *_surf_tags(geodesy.EnuFrame(lat, lon), *roadsmod_tile_bbox(tx, ty)),
                     _nyc_key(geodesy.EnuFrame(lat, lon), roadsmod_tile_bbox(tx, ty)) if buildings else None,
                     ("rules", _ground_rules()),      # (the ground the buildings' floors and the baked models stand on)
+                    *pointobjects.key(),            # (the point objects' tiles: when the dataset changes)
                     bool(de_junctions), *de,        # (the German junction parts last)
                     *hdroads.key())                 # (BNE_HD_ROADS: an HD model's tiles are invalidated when it changes)
     wh = _where_enu(lat, lon, *roadsmod_tile_bbox(tx, ty),
@@ -1614,6 +1622,15 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
             props.extend(wrows)
         if props is not None:       # (New York's rooftop water tanks: the stock model, Forest rows; measured: nyctanks)
             props.extend(nyctanks.tile_rows(_tanks, frame, items, box[0], box[1]))
+        if props is not None:       # (the tile's trees and street furniture of the vector provider, as the game's own generic
+            # groups; the provider's vocabulary never reaches the mod: pointobjects)
+            try:
+                import pointobjects
+                orows = pointobjects.tile_rows(frame, tx, ty, elev)
+                if orows:
+                    props.extend(orows)
+            except Exception as ex:
+                log.warning("point objects: tile %s_%s: %s: %s", tx, ty, type(ex).__name__, ex)
         _cover = buildingsmod.coverage(items, side)
         town = _cover < buildingsmod.POLES_COVERAGE
         # (the tile's buildings and their footprint share: the mod's scene complexity for anonymous performance
@@ -1924,6 +1941,15 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
         garage_sound = (garage_sound + industry.refinery_sound_rows(frame, tx, ty, _s.md, elev)
                         + industry.power_plant_sound_rows(frame, tx, ty, _s.md, elev))
         mark("powerlines")
+    if out_dir and vfs_dir:     # (the vector provider's own sights: a .cdae each, like a 3dmr model;
+        # the provider's model id never reaches the mod - pointobjects)
+        try:
+            import pointobjects
+            _ore = pointobjects.tile_entries(frame, tx, ty, elev, out_dir, vfs_dir)
+            if _ore:
+                _entries = (_entries or []) + _ore
+        except Exception as ex:
+            log.warning("point object models: tile %s: %s: %s", tx, type(ex).__name__, ex)
     import windturbines
     turbine_rows = windturbines.tile_turbines(
         frame, tx, ty, elev, windturbines.worldcover_built_fn(_s.md) if getattr(_s, "md", None) is not None else None)
@@ -2158,6 +2184,7 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
     import revisit
     import threedmr
     import geotiles
+    import pointobjects
     z, gx, gy = geotiles.parse(key)
     tile = geotiles.geobox(gx, gy, z)
     de = ()
@@ -2173,6 +2200,7 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
                        # (the ground rules: rules, the server's own when it asks, earthd.Server.geo_content_key)
                        ("rules", _ground_rules() if rules is None else rules),
                        _nyc_key(tile.frame, tile.box, cache_dir) if buildings else None,
+                       *pointobjects.key(),         # (the vector provider's point objects: dataset and its models)
                        bool(de_junctions), *de,     # (the German junction parts last)
                        *hdroads.key())              # (BNE_HD_ROADS: an HD model's content is invalidated when it changes)
 

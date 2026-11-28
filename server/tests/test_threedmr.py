@@ -1824,6 +1824,57 @@ class UpdateMaterialsTest(unittest.TestCase):
             )
 
 
+class ViewerMaterialsTest(unittest.TestCase):
+    """write_viewer_materials: the page's copy of a tile's baked model materials, beside the textures
+    (native/viewer/web/materials.js reads /data/threedmr_cache/three_dmr.materials.json) - the game's own file
+    lives under the mod folder, which the page need not have."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "threedmr_cache", threedmr.MATERIALS_FILE)
+
+    def _read(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def test_one_entry_per_material_beside_the_textures(self):
+        threedmr.write_viewer_materials(self.tmp, [
+            ("threedmr_a_0", "/temp/beamngEarth/threedmr_cache/threedmr_a_0.png", None, False, None, True),
+            ("threedmr_a_1", None, [0.5, 0.4, 0.3], False, None, False),
+        ])
+        data = self._read()
+        self.assertEqual(set(data), {"threedmr_a_0", "threedmr_a_1"})
+        self.assertEqual(data["threedmr_a_0"]["Stages"][0]["colorMap"],
+                         "/temp/beamngEarth/threedmr_cache/threedmr_a_0.png")
+        self.assertTrue(data["threedmr_a_0"]["doubleSided"])
+        self.assertEqual(data["threedmr_a_1"]["Stages"][0]["diffuseColor"], [0.5, 0.4, 0.3, 1])
+        self.assertFalse(data["threedmr_a_1"]["doubleSided"])
+
+    def test_alpha_is_top_level_and_keeps_other_entries(self):
+        threedmr.write_viewer_materials(self.tmp, [("threedmr_a_0", None, None, False, None, True)])
+        self.assertIn("threedmr_a_0", self._read())
+        threedmr.write_viewer_materials(self.tmp, [("threedmr_b_0", "/x.png", None, True, 0.5, True)])
+        data = self._read()
+        self.assertEqual(set(data), {"threedmr_a_0", "threedmr_b_0"})
+        self.assertTrue(data["threedmr_b_0"]["alphaTest"])
+        self.assertEqual(data["threedmr_b_0"]["alphaRef"], 128)
+
+    def test_unchanged_entries_are_not_rewritten(self):
+        threedmr.write_viewer_materials(self.tmp, [("threedmr_a_0", None, None, False, None, True)])
+        with open(self.path) as f:
+            first = f.read()
+        mtime = os.stat(self.path).st_mtime_ns
+        threedmr.write_viewer_materials(self.tmp, [("threedmr_a_0", None, None, False, None, True)])
+        with open(self.path) as f:
+            self.assertEqual(f.read(), first)
+        self.assertEqual(os.stat(self.path).st_mtime_ns, mtime)
+
+    def test_empty_specs_write_nothing(self):
+        threedmr.write_viewer_materials(self.tmp, [])
+        self.assertFalse(os.path.exists(self.path))
+
+
 def _osm_square_xml(model_id, half_diag_e, half_diag_n, lat0=0.0, lon0=0.0, tag=True):
     """A minimal OSM API 0.6 map response (xml.etree-parseable) holding one closed way: a square centred on
     (lat0, lon0), its corners half_diag_e/half_diag_n local metres east/north/west/south of it (a diamond:
@@ -1946,8 +1997,8 @@ class FeatureVersionTest(unittest.TestCase):
     """FEATURE_VERSION in the roads revisit-cache key: a tile built before 3dmr geo-search existed must not
     come back from the cache without it running."""
 
-    def test_version_is_29(self):
-        self.assertEqual(threedmr.FEATURE_VERSION, 29)
+    def test_version_is_30(self):
+        self.assertEqual(threedmr.FEATURE_VERSION, 30)
 
     def test_revisit_key_changes_with_feature_version(self):
         base = (

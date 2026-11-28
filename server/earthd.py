@@ -3219,6 +3219,15 @@ class Server:
                     log.warning("3dmr: mapped bridge ends: %s: %s", type(ex).__name__, ex)
             if wrows:
                 props.extend(wrows)
+            if props is not None:       # (the tile's trees and street furniture of the vector provider, as the game's own
+                # generic groups; the provider's vocabulary never reaches the mod: pointobjects)
+                try:
+                    import pointobjects
+                    orows = pointobjects.tile_rows(anchor.frame, tx, ty, elev)
+                    if orows:
+                        props.extend(orows)
+                except Exception as ex:
+                    log.warning("point objects: tile %s_%s: %s: %s", tx, ty, type(ex).__name__, ex)
             town = buildingsmod.coverage(items) < buildingsmod.POLES_COVERAGE
         rwalls = []
         ctx = []
@@ -3513,6 +3522,14 @@ class Server:
             import industry
             garage_sound = (garage_sound + industry.refinery_sound_rows(anchor.frame, tx, ty, self.mapdata, elev)
                             + industry.power_plant_sound_rows(anchor.frame, tx, ty, self.mapdata, elev))
+        if self.out_dir and self.vfs_dir:   # (the vector provider's own sight models, beside the tile's 3dmr ones)
+            try:
+                import pointobjects
+                _ore = pointobjects.tile_entries(anchor.frame, tx, ty, elev, self.out_dir, self.vfs_dir)
+                if _ore:
+                    custom_entries = custom_entries + _ore
+            except Exception as ex:
+                log.warning("point object models: tile %s_%s: %s: %s", tx, ty, type(ex).__name__, ex)
         import windturbines
         turbine_rows = windturbines.tile_turbines(
             anchor.frame, tx, ty, elev,
@@ -3854,9 +3871,15 @@ class Server:
         return round(float(anchor.frame.geodetic_to_enu(la, lo, z)[2]), 3)
 
     def _plan_elev(self, la, lo):
-        """The road plans' ground: the DEM at grading.PROFILE_ZOOM with the tunnels' lids (tunnellids)."""
+        """The road plans' ground: the DEM at grading.PROFILE_ZOOM with the tunnels' lids (tunnellids) and the flat
+        areas the sites levelling makes (sitesground: a road or an aisle within a lot or a building's yard is planned
+        on that levelled ground, not on the raw DSM the grading would pull it back to)."""
         z = self.dem.sample(la, lo, gradingmod.PROFILE_ZOOM)
-        return self.lids.apply(la, lo, z) if getattr(self, "lids", None) is not None else z
+        if getattr(self, "lids", None) is not None:
+            z = self.lids.apply(la, lo, z)
+        if getattr(self, "sites", None) is not None:
+            z = self.sites.apply(la, lo, z)
+        return z
 
     def ground(self, frame, la, lo, z):
         """blockworker.ground here: runways graded in, the sea floor carved, the land off the roads roughened."""
@@ -3884,8 +3907,7 @@ class Server:
                 # (every anchor's view of one store: the plans are the planning regions', whatever the anchor)
                 if getattr(self, "plan_store", None) is None:
                     self.plan_store = gradingmod.PlanStore(
-                        self.mapdata, self._plan_elev if getattr(self, "lids", None) is not None
-                        else (lambda la, lo: self.dem.sample(la, lo, gradingmod.PROFILE_ZOOM)), self.road_widths)
+                        self.mapdata, self._plan_elev, self.road_widths)
                     if PLAN_ELSEWHERE and getattr(self, "plan_elsewhere", None) is not None:
                         self.plan_store.delegate = self.plan_elsewhere
                 # (plan_elsewhere: an anchor for the worker's store settings)
