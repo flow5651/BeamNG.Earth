@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import { Net } from './net.js'
 import { World, stats } from './world.js'
 import { Osm } from './osm.js'
+import { Research } from './research.js'
 import { FlyControls } from './controls.js'
 import { Minimap } from './minimap.js'
 import { setWireframe, loadModMaterials, materialStats, setGameMaterials, settings as matSettings } from './materials.js'
@@ -54,6 +55,7 @@ world = new World(net, root)
 // the guide sign while earthd can't be reached, with the button that starts it (offline.js)
 const offline = new Offline(net, viewerConfig)
 const osm = new Osm(world, root)
+const research = new Research(world, root)
 const controls = new FlyControls(camera, canvas, pick)
 const minimap = new Minimap($('minimap'), (lat, lon) => teleport(lat, lon))
 minimap.z = 3
@@ -128,7 +130,7 @@ window.addEventListener('keydown', e => {
 // and the sun, sky and shadows (sky.js: the time of day)
 const lights = new NightLights(root, world.props)
 const sky = new Sky(scene, root, renderer, hemi, sun)
-window.viewer = { camera, controls, world, osm, minimap, scene, lights, sky, offline }      // (for the browser console)
+window.viewer = { camera, controls, world, osm, research, minimap, scene, lights, sky, offline }      // (for the browser console)
 
 const LAST = 'bnge-viewer-last'
 function remember(lat, lon) { try { localStorage.setItem(LAST, JSON.stringify([lat, lon])) } catch (e) { /* none */ } }
@@ -289,6 +291,7 @@ world.on((ev, d) => {
     osm.dirty = true
   } else if (ev === 'far_done' || ev === 'block' || ev === 'anchor') {
     osm.dirty = true
+    research.markDirty()
   }
 })
 
@@ -296,6 +299,7 @@ world.on((ev, d) => {
 // [group, label, detail, the object, on]
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
+  ['layersWorld', 'Ground surfaces', 'Grass, pavers and asphalt on the drawn block (2GIS areas)', () => world.layers.nearGround, true],
   ['layersWorld', 'Physics block', 'The heightmap the tyres drive on', () => world.layers.block, false],
   ['layersWorld', 'Roads and sidewalks', '', () => world.layers.roads, true],
   ['layersWorld', 'Buildings, decks and wires', '', () => world.layers.content, true],
@@ -305,6 +309,9 @@ const LAYERS = [
   ['layersWorld', 'Highway signs', 'Exits, mileposts, merges, speed limits', () => world.layers.signs, true],
   ['layersOsm', 'OSM roads', 'Click one to see its tags', () => osm.ways, true],
   ['layersOsm', 'Connectors', 'Overture road nodes', () => osm.nodes, true],
+  ['layersResearch', 'Our HD roads', 'beamng model at Sarapul (vmap3); the mod serves it, the overlay is a debug view', () => research.roads, false],
+  ['layersResearch', 'Our road signs', 'Detected in panoramas', () => research.signs, true],
+  ['layersResearch', 'Our poles and lamps', 'Detected in panoramas', () => research.poles, true],
 ]
 // a switch row: the box, its label and an optional line of detail (also daylight_ui.js)
 function option(label, detail, on, fn) {
@@ -449,6 +456,7 @@ function frame(now) {
   if (slow > 0.25) {
     slow = 0
     osm.update(p)
+    research.update()
     world.updateSeams()
     if (world.anchor) world.props.update(p.x, p.y)
     ui(agl)
