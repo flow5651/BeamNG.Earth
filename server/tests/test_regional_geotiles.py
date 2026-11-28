@@ -84,7 +84,7 @@ class RegionalGeoTest(unittest.TestCase):
             skin = json.loads((out / bw.geo_names(self.tile.key, aid)['json']).read_text())
             self.assertIn('walkcol', skin)
             shape = cdae.read(out / Path(skin['walk']['shape']).name)
-            self.assertTrue({'bne_eu_curb', 'bne_eu_asphalt_walk'} <=
+            self.assertTrue({'bne_eu_curb', 'bne_eu_walk_pavers'} <=
                             {m['name'] for m in shape['materials']})
         self.assertEqual((out / names['signs']).read_bytes(), sign_bytes)
 

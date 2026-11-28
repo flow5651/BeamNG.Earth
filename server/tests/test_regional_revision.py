@@ -98,7 +98,7 @@ class EuropeTest(unittest.TestCase):
         old,new=build(False),build(True)
         a,b=old.arrays(),new.arrays()
         np.testing.assert_array_equal(a[0],b[0]);np.testing.assert_array_equal(a[1],b[1])
-        self.assertEqual(set(b[3]),{4,5,6})
+        self.assertEqual(set(b[3]),{4,sidewalks.EU_SLAB['pavers'],6})
         for aa,bb in zip(old.col.arrays(),new.col.arrays()):np.testing.assert_array_equal(aa,bb)
 
     def test_exported_sidewalk_uses_packaged_srgb_materials(self):
@@ -110,7 +110,7 @@ class EuropeTest(unittest.TestCase):
                 tile=json.loads(Path(temp,'roads_1_0_0.json').read_text())
                 shape=cdae.read(Path(temp,Path(tile['walk']['shape']).name))
                 names={m['name'] for m in shape['materials']}
-                expected={'bne_eu_curb','bne_eu_asphalt_walk','bne_eu_tactile'} if europe else {'curbs','sidewalk1','tactile_indicator'}
+                expected={'bne_eu_curb','bne_eu_walk_pavers','bne_eu_tactile'} if europe else {'curbs','sidewalk1','tactile_indicator'}
                 self.assertEqual(names,expected)
         materials=json.loads((surfaces.OUT/'main.materials.json').read_text())
         levels=ROOT/'mod/beamng_earth'
