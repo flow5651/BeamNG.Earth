@@ -4,6 +4,13 @@ A browser view of exactly what earthd sends the game: the far field with its ima
 block's heightmap, the road meshes, sidewalks, buildings, decks and far buildings. It also overlays
 the OSM ways and Overture connectors and has a fly camera and a minimap that teleports on click.
 
+The drawn block's ground carries the surface materials' detail textures (grass, pavers, asphalt):
+`web/ground.js` packs the block's masks (`terrain_msg` "layers"/"materials", `server/surface.py`)
+into one material texture and multiplies the ground photo by the material's texture through a
+world-metre tiling overlay. The game's own terrain textures live in the game install, which the
+viewer need not have, so the textures here are made in the page. The **Ground surfaces** switch
+turns the overlay off.
+
 ## How it gets the same bytes
 
 The viewer does not generate anything. It is one more client of earthd (protocol 4,

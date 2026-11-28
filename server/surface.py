@@ -8,12 +8,15 @@ MATERIALS from the ESA WorldCover class under it (docs/research/2026-10-10-world
 server writes one 0/255 mask per material next to the heightmap and the mod imports them with the
 block (8 greyscale masks: +4-5 ms per 512² import, docs/research/2026-10-11-engine-probes.md).
 
-Land cover comes from the map-data cache (mapdata.py "landcover" layer, per z14 cell). Building a
-block never waits for the network: a cell that is not cached yet reads as "no data" (DIRT, the
-material the block had before this module) and is fetched in the background (prefetch around the
-player, kind "prefetch"); the blocks built after it arrives have the right surfaces. The masks are a
-pure function of the cached land cover and the heights, so a block rebuilt from a complete cache is
-the same every time.
+Land cover comes from the map-data cache (mapdata.py "landcover" layer, per z14 cell) and is then
+overridden by the mapped 2GIS areas (areaground.py): parks, green areas and flowerbeds become GRASS
+(the grass detail texture and the GroundCover 3D grass), pedestrian squares become PAVERS (the paver
+tiles), asphalt areas ASPHALT. The area polygons ride the same mask painters as the frontage pads
+(paint_ground_pads), painted after the roads. Building a block never waits for the network: a cell
+that is not cached yet reads as "no data" (DIRT, the material the block had before this module) and
+is fetched in the background (prefetch around the player, kind "prefetch"); the blocks built after
+it arrives have the right surfaces. The masks are a pure function of the cached land cover, the
+heights and the 2GIS areas, so a block rebuilt from a complete cache is the same every time.
 """
 import hashlib
 from runtimeprofiler import step as profile_step
@@ -30,6 +33,7 @@ from runtimeprofiler import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageDraw
 
+import areaground
 import beaches
 import fast
 import dmath
@@ -1131,6 +1135,11 @@ FUEL_PAD_STATIONS = 4096        # stations' pads kept (a few small rings each)
 FRONTAGE_PAD_TILES = 512
 FRONTAGE_PAD_PREFIX = "frontage:"
 FRONTAGE_GRASS_PREFIX = FRONTAGE_PAD_PREFIX + "grass:"
+# 2GIS areas (areaground.py) are painted after the roads: a pedestrian polygon may turn the bare land cover
+# (or a lawn) into pavers, but never paint over a road, setts or an already-paved lot. Areas may paint over
+# each other (grass over pavers, pavers over grass): areaground.ordered draws the narrower polygon last.
+AREA_KEEP = (DIRT, LAWN, DUSTY, GRASS, PAVERS, MUD)
+AREA_MATERIAL = {"grass": GRASS, "pavers": PAVERS, "asphalt": ASPHALT}
 
 
 def paint_pads(idx, lat, lon, pads):
@@ -1151,12 +1160,16 @@ def paint_pads(idx, lat, lon, pads):
     return out
 
 
-def paint_frontage_pads(idx, lat, lon, pads, material=ASPHALT):
-    """Select the terrain squares whose centres are inside an apron or a photographed lawn."""
+def paint_frontage_pads(idx, lat, lon, pads, material=ASPHALT, keep=None):
+    """Select the terrain squares whose centres are inside an apron or a photographed lawn. keep: the
+    materials a pad may paint over (None: everything; GRASS's default is the bare land cover, so a mapped
+    lawn never hides a road)."""
     import polygon
 
     if not pads:
         return idx
+    if keep is None and material == GRASS:
+        keep = (DIRT, LAWN, DUSTY)
     h, w = idx.shape
     to_px = grid_affine(lat, lon)
     out = idx.copy()
@@ -1169,10 +1182,33 @@ def paint_frontage_pads(idx, lat, lon, pads, material=ASPHALT):
         y, x = np.mgrid[y0:y1 + 1, x0:x1 + 1]
         hit = polygon.contains_points(xy, np.c_[x.ravel(), y.ravel()])
         y, x = y.ravel()[hit], x.ravel()[hit]
-        if material == GRASS:
-            keep = np.isin(out[y, x], (DIRT, LAWN, DUSTY))
-            y, x = y[keep], x[keep]
+        if keep is not None:
+            m = np.isin(out[y, x], keep)
+            y, x = y[m], x[m]
         out[y, x] = material
+    return out
+
+
+def paint_area_pads(idx, lat, lon, pads, keep=AREA_KEEP):
+    """idx with the 2GIS areas [(lat (k,), lon (k,), MATERIALS index)] painted in the list's order (later
+    rings over earlier ones: areaground.ordered puts the narrower polygon last), only over keep's materials.
+    One ImageDraw fill for the whole list: a block has thousands of 2GIS rings, and the per-ring
+    point-in-polygon loop cost ~100-200 ms of its build."""
+    if not pads:
+        return idx
+    h, w = idx.shape
+    to_px = grid_affine(lat, lon)
+    im = Image.new("L", (w, h), 255)
+    draw = ImageDraw.Draw(im)
+    for la, lo, material in pads:
+        c, r = to_px(np.asarray(lo), np.asarray(la))
+        draw.polygon(list(zip(np.asarray(c).tolist(), np.asarray(r).tolist())), fill=int(material))
+    area = np.asarray(im)
+    m = area != 255
+    if keep is not None:
+        m &= np.isin(idx, keep)
+    out = idx.copy()
+    out[m] = area[m]
     return out
 
 
@@ -1819,6 +1855,8 @@ class Surface:
                     h.update(np.ascontiguousarray(la, np.float64).tobytes() + b"|"
                              + np.ascontiguousarray(lo, np.float64).tobytes() + b";")
             h.update(b"#")
+        if not bus_only:            # a rebuilt 2GIS areas dataset repaints every block (areaground.signature)
+            h.update(repr(areaground.signature()).encode())
         return h.digest()
 
     def paint_ground_pads(self, idx, lat, lon):
@@ -1827,7 +1865,19 @@ class Surface:
         for sid, rings in self.frontage_pad_items(lat, lon):
             (grass if sid.startswith(FRONTAGE_GRASS_PREFIX) else hard).extend(rings)
         idx = paint_frontage_pads(idx, lat, lon, grass, GRASS)
-        return paint_frontage_pads(idx, lat, lon, hard)
+        idx = paint_frontage_pads(idx, lat, lon, hard)
+        # 2GIS areas (areaground.py): grass in the parks, flowerbeds and lawns, paver tiles on the mapped
+        # pedestrian areas (the user, 2026-11-28: "grass grows where 2GIS has ... grass in parks").
+        try:
+            areas = areaground.ordered(float(np.min(lat)), float(np.max(lat)),
+                                       float(np.min(lon)), float(np.max(lon)))
+        except Exception as e:      # (no areas rather than no ground)
+            log.debug("2GIS areas: %s: %s", type(e).__name__, e)
+            areas = None
+        if areas:
+            idx = paint_area_pads(idx, lat, lon,
+                                  [(la, lo, AREA_MATERIAL[name]) for la, lo, name in areas])
+        return idx
 
     def fuel_pads(self, lat, lon):
         """[(lat (k,), lon (k,))] of the kept pads within the points' bounding box (the painters'; never waits), and

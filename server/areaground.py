@@ -1,0 +1,211 @@
+"""2GIS area polygons on the terrain's material layers.
+
+The user, 2026-11-28: «теперь нужно чтоб рельеф покрывался текстурой плитки и травы и
+росла трава в игре там где 2гис тротуары и трава в парках например Flowerbed_quarter».
+
+The drawn block paints its per-sample material layers (surface.py): the mod gives each
+layer its own detail/base texture and its own ground model (terrain.lua `M.LOOKS`), and
+GroundCover grows the 3D grass on `bngEarthGroundGrass`/`Lawn` (groundcover.lua `M.DEFS`).
+This module feeds those layers the provider's area polygons, by the neutral `areaType`
+the viewer already shows (the beamng repo's `src/sources/twogis/features.mjs`):
+
+    green/forest/lawn/flowerbed/park/wood/football/tennis/sportGround -> GRASS   (grass, 3D grass)
+    paved/square                                                     -> PAVERS  (paver tiles)
+    asphalt                                                          -> ASPHALT
+
+The polygons are the exporter's `_data/2gis-areas.geojson` (the beamng repo's
+`src/tools/twogis-areas.mjs`); without the file the feature is simply off. The file is
+read once per process and the painters are a pure function of it: the same dataset always
+paints the same samples. `kind`/`layer`/`model` are the provider's, never the mod's.
+"""
+import hashlib
+import json
+import logging
+import math
+import os
+import threading
+
+import numpy as np
+
+log = logging.getLogger("earthd.areaground")
+
+VERSION = 1                     # (bump when the dataset's meaning or the material split changes)
+ENV = "BNE_2GIS_AREAS"
+CELL = 0.005                    # degrees: the query grid (a block touches a handful of cells)
+
+# The provider's areaType (features.mjs `AREA_TYPES`) -> the block's material group. A group
+# maps to surface.MATERIALS by name in surface.paint_ground_pads (GRASS, PAVERS, ASPHALT); a
+# provider type absent here (beach, embankment, the coloured playgrounds, water) leaves the
+# land cover alone.
+GRASS = frozenset({"green", "forest", "lawn", "flowerbed", "park", "wood",
+                   "football", "tennis", "sportGround"})
+PAVERS = frozenset({"paved", "square"})
+ASPHALT = frozenset({"asphalt"})
+GROUPS = (("grass", GRASS), ("pavers", PAVERS), ("asphalt", ASPHALT))
+
+_lock = threading.Lock()
+_loaded = None                  # (signature, groups, flat, grid) once per process
+
+
+def _default_path():
+    env = os.environ.get(ENV)
+    if env:
+        return env
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # (an explicit copy in the repo; the exporter is a hand-run bridge, not a sibling read:
+    # a test run must not depend on what is in another checkout.)
+    return os.path.join(root, "_data", "2gis-areas.geojson")
+
+
+def path():
+    return _default_path()
+
+
+def _signature(p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (VERSION, p, int(st.st_mtime_ns), int(st.st_size))
+
+
+def _rings(geometry):
+    """The outer rings ([[lon, lat], ...]) of a GeoJSON Polygon/MultiPolygon (holes are left filled: the
+    provider's areas have none that matter to a 2 m ground sample)."""
+    if not isinstance(geometry, dict):
+        return []
+    kind = geometry.get("type")
+    coords = geometry.get("coordinates")
+    if kind == "Polygon":
+        polys = [coords]
+    elif kind == "MultiPolygon":
+        polys = coords
+    else:
+        return []
+    return [poly[0] for poly in (polys or ()) if poly and poly[0] and len(poly[0]) >= 3]
+
+
+def _arrays(ring):
+    """A provider ring ([[lon, lat], ...]) as (lat (k,), lon (k,)) arrays (the painters' order)."""
+    a = np.asarray(ring, np.float64)
+    return np.ascontiguousarray(a[:, 1]), np.ascontiguousarray(a[:, 0])
+
+
+def _ring_area(la, lo):
+    """The ring's area (degrees squared: only the order matters, a flowerbed is drawn over the square it
+    sits in)."""
+    return .5 * abs(float(np.dot(lo[:-1], la[1:]) - np.dot(lo[1:], la[:-1])))
+
+
+def _cell(lat, lon):
+    return int(math.floor(lat / CELL)), int(math.floor(lon / CELL))
+
+
+def _load():
+    """(signature, groups, flat, grid) once per file (path, mtime, size). An item is
+    (lat0, lon0, lat1, lon1, ring); flat is [(group, item)]; grid maps a (lat cell, lon cell) to the
+    flat indices whose box reaches it. Rings stay provider lists (the numpy arrays are built only for
+    the few hundred a block touches: converting all 32k at load cost ~2 s of the first block)."""
+    global _loaded
+    p = _default_path()
+    sig = _signature(p)
+    empty = {"grass": [], "pavers": [], "asphalt": []}
+    if sig is None:
+        return None, empty, [], {}
+    with _lock:
+        if _loaded is not None and _loaded[0] == sig:
+            return _loaded
+    groups = {"grass": [], "pavers": [], "asphalt": []}
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        for feat in data.get("features") or ():
+            at = (feat.get("properties") or {}).get("areaType")
+            group = next((name for name, types in GROUPS if at in types), None)
+            if group is None:
+                continue
+            for ring in _rings(feat.get("geometry")):
+                xs = [pt[0] for pt in ring]
+                ys = [pt[1] for pt in ring]
+                groups[group].append((min(ys), min(xs), max(ys), max(xs), ring))
+    except Exception as e:          # (a broken file: the feature is off, never the block)
+        log.warning("2GIS areas %s: %s: %s (off)", p, type(e).__name__, e)
+        groups = {"grass": [], "pavers": [], "asphalt": []}
+    flat, grid = [], {}
+    for name, items in groups.items():
+        for it in items:
+            n = len(flat)
+            flat.append((name, it))
+            r0, c0 = _cell(it[0], it[1])
+            r1, c1 = _cell(it[2], it[3])
+            for r in range(r0, r1 + 1):
+                for c in range(c0, c1 + 1):
+                    grid.setdefault((r, c), []).append(n)
+    with _lock:
+        _loaded = (sig, groups, flat, grid)
+    log.info("2GIS areas: %d grass, %d pavers, %d asphalt rings from %s",
+             len(groups["grass"]), len(groups["pavers"]), len(groups["asphalt"]), p)
+    return _loaded
+
+
+def _items(la0, la1, lo0, lo1):
+    """[(group, item)] whose boxes reach the box (degrees), de-duplicated across the grid cells."""
+    _, _, flat, grid = _load()
+    if not flat:
+        return []
+    r0, c0 = _cell(la0, lo0)
+    r1, c1 = _cell(la1, lo1)
+    if (r1 - r0 + 1) * (c1 - c0 + 1) <= len(grid):
+        cells = (((r, c), grid[(r, c)]) for r in range(r0, r1 + 1)
+                 for c in range(c0, c1 + 1) if (r, c) in grid)
+    else:                           # (a whole-world box: walk the few populated cells, not the empty ones)
+        cells = (((r, c), ns) for (r, c), ns in grid.items() if r0 <= r <= r1 and c0 <= c <= c1)
+    seen = set()
+    out = []
+    for _, ns in cells:
+        for n in ns:
+            if n in seen:
+                continue
+            seen.add(n)
+            name, it = flat[n]
+            if it[2] >= la0 and it[0] <= la1 and it[3] >= lo0 and it[1] <= lo1:
+                out.append((name, it))
+    return out
+
+
+def signature():
+    """The dataset's identity for the disk block cache (path, mtime, size; VERSION), or None when off.
+    A rebuilt dataset invalidates every block so the new layers are painted; the painters below are
+    pure, so no other state is needed."""
+    return _signature(_default_path())
+
+
+def pads(la0, la1, lo0, lo1):
+    """{"grass": [(lat (k,), lon (k,))], "pavers": [...], "asphalt": [...]} of the rings whose boxes reach
+    the box (degrees). Never raises: a missing or broken dataset is simply no pads."""
+    out = {"grass": [], "pavers": [], "asphalt": []}
+    for name, it in _items(la0, la1, lo0, lo1):
+        out[name].append(_arrays(it[4]))
+    return out
+
+
+def ordered(la0, la1, lo0, lo1):
+    """[(lat (k,), lon (k,), group)] of the rings whose boxes reach the box (degrees), largest first. The
+    painter draws the later rings over the earlier, so the narrower polygon wins: a flowerbed inside a
+    pedestrian square stays grass, a paved path inside a park stays paved."""
+    items = []
+    for name, it in _items(la0, la1, lo0, lo1):
+        la, lo = _arrays(it[4])
+        items.append((_ring_area(la, lo), la, lo, name))
+    items.sort(key=lambda it: it[0], reverse=True)
+    return [(la, lo, name) for _, la, lo, name in items]
+
+
+def digest(la0, la1, lo0, lo1):
+    """A hash of the dataset identity and the rings in the box (tests/keys that want a per-box value)."""
+    h = hashlib.sha256(repr(signature()).encode())
+    for name, it in _items(la0, la1, lo0, lo1):
+        la, lo = _arrays(it[4])
+        h.update(name.encode() + b"\0")
+        h.update(la.tobytes() + b"|" + lo.tobytes() + b";")
+    return h.digest()

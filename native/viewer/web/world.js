@@ -12,27 +12,36 @@ import { decodeGray } from './png16.js'
 import * as geo from './geodesy.js'
 import { meshesOf, dispose, farPalette, forName } from './materials.js'
 import { Props } from './props.js'
+import * as ground from './ground.js'
 
 const MOD_VERSION = 'viewer-0.1'
 const POSE_S = 0.5             // core.lua POSE_INTERVAL
 const REBASE_M = 8000          // a new anchor once the camera is this far from the origin (Chebyshev)
 const KEEP_NEAR_M = 20000      // a teleport this close keeps what is shown (as a rebase)
 const LOADERS = 8              // files fetched at once
+const GROUND_LOADERS = 3       // ...and how many of them the terrain far tiles may always use (see onFarTile)
 
 // --- loading -----------------------------------------------------------------------------------
 const queue = []
-let active = 0
+const groundQueue = []         // the terrain far tiles: the ground the block and the buildings stand on
+let active = 0, activeGround = 0
 function pump() {
+  while (activeGround < GROUND_LOADERS && groundQueue.length) {
+    const job = groundQueue.shift()
+    activeGround++
+    job().finally(() => { activeGround--; pump() })
+  }
   while (active < LOADERS && queue.length) {
     const job = queue.shift()
     active++
     job().finally(() => { active--; pump() })
   }
 }
-function schedule(fn, front = false) {
+function schedule(fn, front = false, groundTile = false) {
   return new Promise((resolve, reject) => {
     const job = () => fn().then(resolve, reject)
-    if (front) queue.unshift(job); else queue.push(job)
+    if (groundTile) groundQueue.push(job)
+    else if (front) queue.unshift(job); else queue.push(job)
     pump()
   })
 }
@@ -97,11 +106,16 @@ export class World {
     this.anchorRoads = new Map() // 'aid:key' -> { aid, objs } (non-geo road tiles)
     this.farGeo = new Map()      // 'kind:gkey' -> { kind, frame, parts: {sub: {..., obj}} }
     this.slotsGone = []
+    // decoded shapes by session path (LRU): a tile's custom models that repeat (thousands of
+    // the same tree/bush .cdae under different entries) are fetched and decoded once, not per
+    // instance. Pooled slot shapes are never kept (files are replaced in place).
+    this.shapeCache = new Map()
+    this.shapeCacheMax = 64
     this.cam = null
     this.poseTimer = 0
     this.lastPose = null
     this.listeners = []
-    this.layers = { ground: new THREE.Group(), block: new THREE.Group(), roads: new THREE.Group(),
+    this.layers = { ground: new THREE.Group(), nearGround: new THREE.Group(), block: new THREE.Group(), roads: new THREE.Group(),
       content: new THREE.Group(), farbld: new THREE.Group(), props: new THREE.Group(), rails: new THREE.Group(),
       signs: new THREE.Group() }
     for (const [name, g] of Object.entries(this.layers)) { g.name = name; root.add(g) }
@@ -218,6 +232,7 @@ export class World {
     for (const k of [...this.anchorRoads.keys()]) this.dropAnchorRoad(k)
     for (const k of [...this.farGeo.keys()]) this.dropFarGeo(k)
     this.props.dropAll()
+    this.releaseGround()
     if (this.block?.obj) { this.block.obj.removeFromParent(); dispose(this.block.obj) }
     this.block = null
     for (const [aid, e] of this.anchors) {
@@ -286,6 +301,8 @@ export class World {
       case 'roads_drop':
         if (geo.parseKey(msg.key)) this.dropGeoRoad(msg.key); else this.dropAnchorRoad(`${msg.anchorId}:${msg.key}`)
         break
+      case 'veg_tile': this.onVegTile(msg); break
+      case 'veg_drop': this.props.drop(`v:${msg.key}`); break
       case 'bldfar_tile': this.onFarGeo(msg, 'F'); break
       case 'bldsky_tile': this.onFarGeo(msg, 'S'); break
       case 'brfar_tile': this.onFarGeo(msg, 'B'); break
@@ -382,6 +399,14 @@ export class World {
     }
     const g = new THREE.BufferGeometry()
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+    // mask/base UVs: the block's masks and photo are one sample per terrain sample, row 0 = north
+    const uvs = new Float32Array(n * n * 2)
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = (j * n + i) * 2
+      uvs[k] = (i * STEP + 0.5) / N
+      uvs[k + 1] = (j * STEP + 0.5) / N
+    }
+    g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
     g.setIndex(new THREE.BufferAttribute(idx, 1))
     g.computeVertexNormals()
     const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: 0xd08040, wireframe: true, transparent: true, opacity: 0.35 }))
@@ -389,9 +414,45 @@ export class World {
     const groups = this.anchorGroups(aid)
     if (!groups) return
     if (this.block?.obj) { this.block.obj.removeFromParent(); dispose(this.block.obj) }
+    this.releaseGround()
     groups.block.add(mesh)
     this.block = { aid, cx: t.cx, cy: t.cy, msg: t, obj: mesh, heights, N, s, x0, y0 }
     this.emit('block', this.block)
+    // the surface materials' detail over the ground (grass, pavers, asphalt): built off the masks
+    // earthd wrote beside the heightmap (server/surface.py), which the game uses as its terrain layers
+    this.buildGround(aid, t, token, g).catch(e => { stats.failed++; stats.lastError = String(e) })
+  }
+
+  // The drawn block's ground detail: the masks pick each sample's material (surface.py MATERIALS),
+  // and the overlay multiplies the ground photo by that material's texture (ground.js). The masks
+  // are only for the current block; outside its footprint the far tiles show as they are.
+  async buildGround(aid, t, token, geo) {
+    if (!Array.isArray(t.layers) || !t.layers.length || !Array.isArray(t.materials)) return
+    let packed
+    try { packed = await ground.packMasks(t.layers, t.materials, async p => decodeGray(await fetchBytes(p))) }
+    catch (e) { stats.failed++; stats.lastError = String(e); return }
+    const groups = this.anchorGroups(aid)
+    const b = this.block
+    if (this.blockToken !== token || !packed || !b || b.aid !== aid || !groups) { packed?.texture.dispose(); return }
+    const overlayGeo = geo.clone()
+    const obj = new THREE.Mesh(overlayGeo, ground.overlayMaterial(packed.texture))
+    obj.position.set(b.x0, b.y0, 0)
+    obj.renderOrder = 1                 // after the opaque far tiles it multiplies
+    obj.raycast = () => {}              // the ground is not pickable
+    groups.nearGround.add(obj)
+    b.ground = { obj, mask: packed.texture, geo: overlayGeo, mat: obj.material }
+  }
+
+  // drop the current block's ground overlay (its geometry, material and mask texture; the detail
+  // textures it shares stay, ground.js keeps them for the page)
+  releaseGround() {
+    const o = this.block?.ground
+    if (!o) return
+    if (o.obj) o.obj.removeFromParent()
+    if (o.geo) o.geo.dispose()
+    if (o.mat) o.mat.dispose()
+    if (o.mask) o.mask.dispose()
+    this.block.ground = null
   }
 
   // the ground height under (x, y) of the current world: the physics block (exact, bilinear), else the finest
@@ -444,6 +505,9 @@ export class World {
       if (n) t.slot = [+n[1], msg.slotSerial]
     }
     this.far.set(k, t)
+    // the ground does not wait for the parts: behind them (the parts keep arriving and jump the queue) the near far
+    // tiles starved, and the coarse global tiles stayed over the near ground (the swap waits for the tiles), which
+    // sank every building by the DSM's few metres. `true` = the reserved ground loaders above.
     t.promise = schedule(async () => {
       try {
         const [s, tex] = await Promise.all([loadShape(msg.shape), msg.texture ? loadTexture(msg.texture) : null])
@@ -464,7 +528,7 @@ export class World {
         this.releaseSlot(t)
         this.runSwaps()
       }
-    })
+    }, false, true)
   }
 
   // a tile's grid heights (its vertices inside its footprint; skirts hang below the edges and are left out)
@@ -569,7 +633,24 @@ export class World {
   // a part's shape: its pooled path if the message has one; the slot is let go once the file was read
   async partObject(vfs, slot) {
     try {
-      const s = await schedule(() => loadShape(vfs), true)
+      let p
+      if (slot) {
+        p = schedule(() => loadShape(vfs), true)
+      } else {
+        p = this.shapeCache.get(vfs)
+        if (p) {                                // (LRU: move a hit to the young end)
+          this.shapeCache.delete(vfs); this.shapeCache.set(vfs, p)
+        } else {
+          // cache the promise, so the thousands of entries of one tree .cdae share one fetch
+          p = schedule(() => loadShape(vfs), true)
+          this.shapeCache.set(vfs, p)
+          p.catch(() => { if (this.shapeCache.get(vfs) === p) this.shapeCache.delete(vfs) })
+          while (this.shapeCache.size > this.shapeCacheMax) {
+            this.shapeCache.delete(this.shapeCache.keys().next().value)
+          }
+        }
+      }
+      const s = await p
       const g = new THREE.Group()
       for (const m of meshesOf(s.drawn, s.names)) g.add(m)
       return g
@@ -632,6 +713,20 @@ export class World {
       })
     }
     this.releaseUnused(msg, used)
+    // (the tile's baked models - 3dmr.eu, the player's own, the region's passports: roads.lua onTile leaves "b3dmr" to
+    // the geotiles, the page draws it here too, at pos in the anchor's world like every other part)
+    for (const ci of (Array.isArray(data.b3dmr) ? data.b3dmr : [])) {
+      if (!ci || typeof ci.shape !== 'string' || !Array.isArray(ci.pos)) continue
+      this.partObject(ci.shape).then(obj => {
+        if (!obj || this.anchorRoads.get(k) !== t || !groups) { if (obj) dispose(obj); return }
+        obj.position.set(ci.pos[0], ci.pos[1], ci.pos[2] || 0)
+        obj.userData.kind = 'model'
+        obj.name = `model ${msg.key}`
+        groups.content.add(obj)
+        t.objs.push(obj)
+        this.emit('roads')
+      })
+    }
     if (!data.road && Array.isArray(data.chunks) && groups) {
       const obj = chunkRibbons(data.chunks)
       if (obj) { groups.roads.add(obj); t.objs.push(obj) }
@@ -683,8 +778,36 @@ export class World {
       if (e && e.shape && Array.isArray(e.pos)) { pivots += +e.pivot || 0; np++ }
     }
     t.rowPivot = np ? pivots / np : 0
+    // (the tile's baked models - 3dmr.eu, the player's own, the region's passports: roads.lua onGeoTile "b3dmr":
+    // each at its own pos, in the bld part's placement (t.pls.bld or t.rowPl), rigid like the content parts)
+    const models = Array.isArray(data.b3dmr) ? data.b3dmr : []
+    if (models.length) {
+      const pivot = t.parts.bld ? t.parts.bld.pivot : t.rowPivot
+      t.models = []
+      for (const ci of models) {
+        if (!ci || typeof ci.shape !== 'string' || !Array.isArray(ci.pos)) continue
+        const p = { what: 'b3dmr', shape: ci.shape, pos: [ci.pos[0], ci.pos[1], ci.pos[2] || 0], pivot, obj: null }
+        t.models.push(p)
+        this.loadGeoModel(t, p)
+      }
+    }
     this.props.add(`p${msg.key}`, data.props, { frame, pivot: t.rowPivot })
     this.props.add(`g${msg.key}`, data.guardrails, { frame, pivot: t.rowPivot })
+  }
+
+  // a vegetation tile (vegetation.py, trees.lua onTile): its file's trees, bushes and rocks ({groups, stride, flat},
+  // or {groups, items}) go into the props layer with the rest of the rows - a geotile's in its own frame (frame,
+  // pivot: placed into the current world, moved at a rebase), an anchor's tile in the anchor's world
+  async onVegTile(msg) {
+    let data = msg.data
+    if (!data) {
+      try { data = JSON.parse(new TextDecoder().decode(await fetchBytes(msg.path))) } catch (e) { stats.failed++; stats.lastError = String(e); return }
+    }
+    if (!data || typeof data !== 'object') return
+    const frame = geo.frameOf(msg.frame || data.frame, msg.key)
+    const geoInfo = frame ? { frame, pivot: +(msg.pivot ?? data.pivot ?? 0) } : null
+    this.props.add(`v:${msg.key}`, data, geoInfo, msg.anchorId)
+    this.emit('roads')
   }
 
   loadGeoPart(t, p, path, slot) {
@@ -697,6 +820,21 @@ export class World {
       obj.userData.kind = p.what
       p.obj = obj
       ;(this.layers.content).add(obj)
+      this.placePart(t.frame, p)
+      this.emit('roads')
+    })
+  }
+
+  // a geotile's baked model (b3dmr): its own shape at its own pos, placed like the bld part
+  loadGeoModel(t, p) {
+    const token = {}
+    p.token = token
+    this.partObject(p.shape).then(obj => {
+      if (!obj || t.dropped || p.token !== token) { if (obj) dispose(obj); return }
+      obj.matrixAutoUpdate = false
+      obj.userData.kind = 'model'
+      p.obj = obj
+      this.layers.content.add(obj)
       this.placePart(t.frame, p)
       this.emit('roads')
     })
@@ -715,7 +853,10 @@ export class World {
 
   placeGeo() {
     for (const t of this.far.values()) if (t.aid === 0 && t.obj) this.placeGlobal(t)
-    for (const t of this.geoRoads.values()) for (const p of Object.values(t.parts)) this.placePart(t.frame, p)
+    for (const t of this.geoRoads.values()) {
+      for (const p of Object.values(t.parts)) this.placePart(t.frame, p)
+      for (const p of t.models || []) this.placePart(t.frame, p)
+    }
     for (const f of this.farGeo.values()) for (const p of Object.values(f.parts)) this.placePart(f.frame, p)
     this.props.placeAll()
   }
@@ -779,6 +920,7 @@ export class World {
     t.dropped = true
     this.geoRoads.delete(gkey)
     for (const p of Object.values(t.parts)) if (p.obj) { p.obj.removeFromParent(); dispose(p.obj) }
+    for (const p of t.models || []) if (p.obj) { p.obj.removeFromParent(); dispose(p.obj) }
     if (t.skin) for (const o of t.skin.objs) { o.removeFromParent(); dispose(o) }
     this.props.drop(`p${gkey}`)
     this.props.drop(`g${gkey}`)

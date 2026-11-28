@@ -955,6 +955,16 @@ three days of testing: dem 741 MB / 7.5k files, imagery 1.4 GB / 35k, deshadow 7
   next blocks have it. `surfaceComplete` in the heightmap info says whether every cell was there.
 - Masks are evicted with their heightmap. On by default since 2026-10-11 (`--surface off` disables it); the tyre contact
   material per class was checked at Fells Point, Serengeti, Everest Base Camp and Monument Valley.
+- Mapped 2GIS areas (`server/areaground.py`; the exporter is `src/tools/twogis-areas.mjs` in the
+  beamng repo): the provider's polygons with a neutral `areaType` are painted over the land cover
+  after the roads (`Surface.paint_ground_pads`, the same painters as the frontage pads): green /
+  forest / lawn / flowerbed / park / wood / sport areas -> GRASS (the grass detail texture and the
+  GroundCover 3D grass), paved / square (pedestrian areas, sidewalks) -> PAVERS (the paver tiles),
+  asphalt -> ASPHALT. Painted largest first, so a flowerbed inside a pedestrian square stays grass
+  and a paved path inside a park stays paved; the painter never overwrites a road.
+  `_data/2gis-areas.geojson` (a hand-run export of the town being played); without it the feature
+  is off. The dataset's identity joins the block cache key (`Surface.pad_digest`), so a rebuilt
+  export repaints.
 - Ground cover (`groundcover.lua`): stock GroundCover definitions read at runtime from official levels
   (Hirochi Raceway green grass, West Coast USA dry grass and scrub, sparse green grass between the scrub;
   their material files loaded first)
@@ -1682,8 +1692,6 @@ wall, shop by shop (6-11 m); storefronts take the wall facing a street, not a se
 - Towns (road tiles under 30 % footprint cover): wired wooden utility poles every 40 m on one side with
   a cobra-head lamp on every other pole, instead of metal lamp posts; dense cores keep the posts.
 - Hydrants every 120 m on town streets (alternating sides), benches and bins on major ones.
-- Street trees: half the town streets (hashed per street) get a row of small broadleaves in pits every
-  11 m, 0.9 m from the curb, both sides (the canopy model has few in dense streets).
 
 - Street lights on the sidewalk runs, 0.5 m from the curb, arm over the road (East Coast USA's
   `eca_lamppost`): residential streets one side every 40 m, tertiary / secondary / primary both sides
