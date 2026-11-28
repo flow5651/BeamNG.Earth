@@ -402,6 +402,7 @@ local function loadBlock(tr)
     roads.terrainSwapped()      -- its collision follows by itself next frame: no other rebuild meanwhile
     groundcover.afterBlockChange()
     st.blockMsg = tr            -- (the block in use, as it was sent: a generation swap's rollback installs it again)
+    terrain.setGround(tr.ground, x, y, tr.zBase)   -- the paved areas over the .ter (terrain.lua; areamesh.py)
     return true, nil, true
   end
   local ok, err = terrain.load(tr.heightmap, sq, maxH, x, y, tr.zBase, layers, base, tonumber(tr.baseSize))
@@ -410,7 +411,10 @@ local function loadBlock(tr)
   end
   -- every block import / move drops all the grass on it; rebuild it before this frame is drawn
   groundcover.afterBlockChange()
-  if ok then st.blockMsg = tr end   -- (as above: every terrain install leaves the snapshot a rollback needs)
+  if ok then
+    st.blockMsg = tr          -- (as above: every terrain install leaves the snapshot a rollback needs)
+    terrain.setGround(tr.ground, x, y, tr.zBase)     -- (as above: the paved areas over the terrain)
+  end
   return ok, err
 end
 

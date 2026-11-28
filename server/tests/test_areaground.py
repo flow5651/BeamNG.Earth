@@ -78,7 +78,7 @@ class AreaGroundTest(unittest.TestCase):
         self.assertEqual(sum(len(v) for v in pads.values()), 0)
         self.assertIsNone(areaground.signature())
 
-    def test_paint_ground_pads_turns_grass_into_pavers_but_keeps_roads(self):
+    def test_paint_ground_pads_paints_grass_and_leaves_the_paved_areas_to_the_mesh(self):
         # grass over the whole grid, a paved pedestrian area on the right, an asphalt road stripe inside it
         self.write([
             feature("flowerbed", enu_ring(0, 0, 16, 16)),
@@ -92,9 +92,12 @@ class AreaGroundTest(unittest.TestCase):
         self.addCleanup(sf.close)
         out = sf.paint_ground_pads(ground, lat, lon)
         self.assertTrue(np.all(out[0:4, 0:2] == surface.GRASS))          # the flowerbed, left half
-        self.assertTrue(np.all(out[0:4, 6:8] == surface.PAVERS))         # the pedestrian area, right half
+        # the pedestrian area's samples go back to the land cover: the paved areas are drawn as vector
+        # meshes from their own rings (surface.paint_ground_pads' docstring), so the 1 m layer maps never
+        # show their staircase
+        self.assertTrue(np.all(out[0:4, 6:8] == surface.DIRT))
         self.assertEqual(out[0, 4], surface.ASPHALT)                     # the road is not painted over
-        self.assertEqual(np.count_nonzero(out == surface.DIRT), 0)
+        self.assertNotIn(surface.PAVERS, out)
 
     def test_a_flowerbed_inside_a_pedestrian_square_stays_grass(self):
         # the provider's own layering (the user's point): a small Flowerbed_quarter is inside a larger
@@ -110,8 +113,8 @@ class AreaGroundTest(unittest.TestCase):
         self.addCleanup(sf.close)
         out = sf.paint_ground_pads(ground, lat, lon)
         self.assertEqual(out[3, 3], surface.GRASS)           # inside the flowerbed
-        self.assertEqual(out[6, 6], surface.PAVERS)          # the pedestrian square around it
-        self.assertNotIn(surface.DIRT, out)
+        self.assertEqual(out[6, 6], surface.DIRT)            # the pedestrian square: to the mesh, not the map
+        self.assertNotIn(surface.PAVERS, out)
 
     def test_pavers_do_not_paint_over_an_already_paved_lot(self):
         self.write([feature("paved", enu_ring(0, 0, 16, 16))])
@@ -121,6 +124,42 @@ class AreaGroundTest(unittest.TestCase):
         sf = surface.Surface(None)
         self.addCleanup(sf.close)
         np.testing.assert_array_equal(sf.paint_ground_pads(ground, lat, lon), ground)
+
+    def test_local_rings_are_block_local_clipped_and_pavers_only(self):
+        # a block whose south-west corner is ENU (8, 8), 16 m square
+        self.write([
+            feature("square", enu_ring(8, 8, 16, 16), kind="ground"),    # inside: local [0, 8]^2
+            feature("square", enu_ring(-8, 0, 24, 16), kind="ground"),   # over both sides: clipped in
+            feature("flowerbed", enu_ring(0, 0, 16, 16)),                # grass: not exported
+        ])
+        rings = areaground.local_rings(FRAME, -90., 90., -180., 180., 8.0, 8.0, 16.0)
+        self.assertEqual([name for name, _ in rings], ["pavers", "pavers"])   # largest (clipped) first
+        for _, pts in rings:                                   # every vertex inside the block
+            for x, y in pts:
+                self.assertGreaterEqual(x, 0.0)
+                self.assertLessEqual(x, 16.0)
+                self.assertGreaterEqual(y, 0.0)
+                self.assertLessEqual(y, 16.0)
+        wide, inside = rings[0][1], rings[1][1]
+        self.assertEqual(sorted(map(tuple, wide)), [(0.0, 0.0), (0.0, 8.0), (16.0, 0.0), (16.0, 8.0)])
+        self.assertEqual(sorted(map(tuple, inside)), [(0.0, 0.0), (0.0, 8.0), (8.0, 0.0), (8.0, 8.0)])
+
+    def test_local_rings_off_dataset_is_empty(self):
+        os.environ[areaground.ENV] = os.path.join(self.dir, "nope.geojson")
+        areaground._loaded = None
+        self.assertEqual(areaground.local_rings(FRAME, -90., 90., -180., 180., 0., 0., 16.), [])
+
+    def test_local_rings_keep_the_painters_order(self):
+        # ordered(): the largest first, so the narrower polygon is drawn last (over it) — the mesh
+        # keeps that order too, and with it the layering the masks paint
+        self.write([feature("paved", enu_ring(0, 0, 16, 16)),
+                    feature("paved", enu_ring(4, 4, 8, 8))])
+        rings = areaground.local_rings(FRAME, -90., 90., -180., 180., 0.0, 0.0, 16.0)
+        areas = [abs(0.5 * sum(pts[i][0] * pts[(i + 1) % len(pts)][1]
+                               - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts))))
+                 for _, pts in rings]
+        self.assertEqual(len(areas), 2)
+        self.assertGreater(areas[0], areas[1])         # largest first
 
 
 if __name__ == "__main__":

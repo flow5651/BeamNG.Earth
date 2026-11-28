@@ -4515,6 +4515,18 @@ class Server:
                  " ".join(f"{k} {v:.2f}" for k, v in info.get("stages", {}).items()))
         return info
 
+    # The block's 2GIS paved areas (pavers, asphalt) in block-local metres, written beside the heightmap and
+    # named in terrain_msg: "areas" (the viewer draws the rings as vector meshes, so a sidewalk edge is the
+    # line its polygon was drawn from, not the 1 m staircase the terrain's layer maps can only hold) and
+    # "ground" (the game's render-only .cdae, areamesh.py; surface.paint_ground_pads leaves the paved samples
+    # to it). Grass areas are left to the layer maps (the game's GroundCover grows its 3D grass on them).
+    # (None, None) when the dataset is absent or the block has no paved area.
+    def _area_rings(self, anchor, keep, cx, cy, info):
+        import areamesh
+        size = self.layout.block * heightmap.SQUARE
+        return areamesh.export(self.out_dir, anchor.id, cx, cy, anchor.frame, keep, size,
+                               info["zBase"], info["maxHeight"])
+
     def _make_heightmap_here(self, anchor, cx, cy, progress, t0, q, base=None, provisional=False, ground_at=(0.0, 0.0),
                              ground=False):
         with self.hm_here_lock:
@@ -4624,6 +4636,7 @@ class Server:
             idx = surfacemod.fold_layers(idx, land, heightmap.SQUARE, stages)   # (fewer layers: a cheaper swap)
             complete = complete and roads_complete
             info["layers"] = surfacemod.write_masks(idx[::-1], self.out_dir, self.hm_name((anchor.id, cx, cy))[:-4])
+            info["areas"], info["ground"] = self._area_rings(anchor, keep, cx, cy, info)
             info["surfaceComplete"] = complete
             info["roadsComplete"] = roads_complete
         pre = None if idx is None else idx.copy()      # (the block cache's: before the holes)
@@ -9414,6 +9427,10 @@ class Connection:
             out["baseSize"] = self.s.layout.block * heightmap.SQUARE
         if info.get("ter"):         # the same block as the engine's terrain file (swapped in, no import)
             out["ter"] = f"{self.s.vfs_dir}/{info['ter']}"
+        if info.get("areas"):       # the paved areas as vector rings, block-local metres (the viewer's meshes)
+            out["areas"] = f"{self.s.vfs_dir}/{info['areas']}"
+        if info.get("ground"):      # ... and the game's render-only ground mesh of the same rings (areamesh.py)
+            out["ground"] = f"{self.s.vfs_dir}/{info['ground']}"
         return out
 
     def preload_place(self, msg):

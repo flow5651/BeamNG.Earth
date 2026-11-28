@@ -13,6 +13,7 @@ import * as geo from './geodesy.js'
 import { meshesOf, dispose, farPalette, forName } from './materials.js'
 import { Props } from './props.js'
 import * as ground from './ground.js'
+import * as areaMod from './areas.js'
 
 const MOD_VERSION = 'viewer-0.1'
 const POSE_S = 0.5             // core.lua POSE_INTERVAL
@@ -419,41 +420,73 @@ export class World {
     this.block = { aid, cx: t.cx, cy: t.cy, msg: t, obj: mesh, heights, N, s, x0, y0 }
     this.emit('block', this.block)
     // the surface materials' detail over the ground (grass, pavers, asphalt): built off the masks
-    // earthd wrote beside the heightmap (server/surface.py), which the game uses as its terrain layers
-    this.buildGround(aid, t, token, g).catch(e => { stats.failed++; stats.lastError = String(e) })
+    // earthd wrote beside the heightmap (server/surface.py), which the game uses as its terrain layers,
+    // and the paved areas' own vector rings (server/earthd.py _area_rings, areas.js) over them
+    this.buildGround(aid, t, token, g, heights, N, s).catch(e => { stats.failed++; stats.lastError = String(e) })
   }
 
-  // The drawn block's ground detail: the masks pick each sample's material (surface.py MATERIALS),
-  // and the overlay multiplies the ground photo by that material's texture (ground.js). The masks
-  // are only for the current block; outside its footprint the far tiles show as they are.
-  async buildGround(aid, t, token, geo) {
-    if (!Array.isArray(t.layers) || !t.layers.length || !Array.isArray(t.materials)) return
-    let packed
-    try { packed = await ground.packMasks(t.layers, t.materials, async p => decodeGray(await fetchBytes(p))) }
-    catch (e) { stats.failed++; stats.lastError = String(e); return }
+  // The drawn block's ground: the paved areas as their own vector rings (areas.js, server _area_rings),
+  // triangulated and laid on the heights, and the masks' land cover (grass, the base asphalt) as a
+  // texture over the ground photo. The masks' samples under the areas are cleared (the cover) so their
+  // 1 m raster edge does not show beside the meshes. The masks are only for the current block; outside
+  // its footprint the far tiles show as they are.
+  async buildGround(aid, t, token, geo, heights, N, s) {
     const groups = this.anchorGroups(aid)
     const b = this.block
-    if (this.blockToken !== token || !packed || !b || b.aid !== aid || !groups) { packed?.texture.dispose(); return }
-    const overlayGeo = geo.clone()
-    const obj = new THREE.Mesh(overlayGeo, ground.overlayMaterial(packed.texture))
-    obj.position.set(b.x0, b.y0, 0)
-    obj.renderOrder = 1                 // after the opaque far tiles it blends over them
-    obj.receiveShadow = true
-    obj.raycast = () => {}              // the ground is not pickable
-    groups.nearGround.add(obj)
-    b.ground = { obj, mask: packed.texture, geo: overlayGeo, mat: obj.material }
+    if (!groups || !b || b.aid !== aid) return
+    let areas = null, cover = null
+    if (t.areas) {
+      try {
+        const json = JSON.parse(new TextDecoder().decode(await fetchBytes(t.areas)))
+        areas = areaMod.parseAreas(json)
+        if (areas) cover = areaMod.rasterize(areas, N, s)
+      } catch (e) { stats.lastError = String(e) }     // (areas are optional: the masks still draw)
+    }
+    let packed = null
+    if (Array.isArray(t.layers) && t.layers.length && Array.isArray(t.materials)) {
+      try { packed = await ground.packMasks(t.layers, t.materials, async p => decodeGray(await fetchBytes(p)), cover) }
+      catch (e) { stats.failed++; stats.lastError = String(e) }
+    }
+    if (this.blockToken !== token || b !== this.block) { packed?.texture.dispose(); return }
+    if (packed) {
+      const overlayGeo = geo.clone()
+      const obj = new THREE.Mesh(overlayGeo, ground.overlayMaterial(packed.texture))
+      obj.position.set(b.x0, b.y0, 0)
+      obj.renderOrder = 1               // after the opaque far tiles it blends over them
+      obj.receiveShadow = true
+      obj.raycast = () => {}            // the ground is not pickable
+      groups.nearGround.add(obj)
+      b.ground = { obj, mask: packed.texture, geo: overlayGeo, mat: obj.material }
+    }
+    if (areas) {
+      const obj = areaMod.mesh(areas, { heights, N, s })
+      if (obj.children.length) {
+        obj.position.set(b.x0, b.y0, 0)
+        groups.nearGround.add(obj)
+        b.areas = obj
+      }
+    }
   }
 
-  // drop the current block's ground overlay (its geometry, material and mask texture; the detail
-  // textures it shares stay, ground.js keeps them for the page)
+  // drop the current block's ground: the mask overlay (its geometry, material and weight texture; the
+  // detail textures stay, ground.js keeps them for the page) and the area meshes (their own geometry
+  // and materials, not the shared textures)
   releaseGround() {
-    const o = this.block?.ground
-    if (!o) return
-    if (o.obj) o.obj.removeFromParent()
-    if (o.geo) o.geo.dispose()
-    if (o.mat) o.mat.dispose()
-    if (o.mask) o.mask.dispose()
-    this.block.ground = null
+    const b = this.block
+    if (!b) return
+    const o = b.ground
+    if (o) {
+      if (o.obj) o.obj.removeFromParent()
+      if (o.geo) o.geo.dispose()
+      if (o.mat) o.mat.dispose()
+      if (o.mask) o.mask.dispose()
+      b.ground = null
+    }
+    if (b.areas) {
+      b.areas.removeFromParent()
+      for (const m of b.areas.children) { m.geometry.dispose(); m.material.dispose() }
+      b.areas = null
+    }
   }
 
   // the ground height under (x, y) of the current world: the physics block (exact, bilinear), else the finest

@@ -5,12 +5,20 @@ block's heightmap, the road meshes, sidewalks, buildings, decks and far building
 the OSM ways and Overture connectors and has a fly camera and a minimap that teleports on click.
 
 The drawn block's ground carries the surface materials' own colour and texture (grass, pavers,
-asphalt): `web/ground.js` packs the block's masks (`terrain_msg` "layers"/"materials",
-`server/surface.py`) into one material texture and paints each sample's material texture over the
-ground, tiled by world metres, so a park reads as grass and a square as slabs rather than the photo
-with a faint grain. The game's own terrain textures live in the game install, which the viewer need
-not have, so the textures here are made in the page. The **Ground surfaces** switch turns the overlay
-off.
+asphalt). The paved areas (the provider's pavers and asphalt rings) are drawn as **vector meshes**:
+`server/earthd.py` exports the block's rings in block-local metres beside the heightmap
+(`terrain_msg` "areas", `_area_rings`), and `web/areas.js` triangulates them, lays them on the
+block's heights and gives each its material's texture (`web/ground.js`, tiled by world metres). So a
+sidewalk's edge is the straight or curved line it was drawn from, not a 1 m staircase. The same rings
+fill a one-sample cover that `ground.js` removes from the mask overlay (`packMasks`' `cover`), so the
+raster edge underneath never shows beside the mesh. Grass areas are left to the masks: `ground.js`
+packs the block's masks (`terrain_msg` "layers"/"materials", `server/surface.py`) into one material
+texture and paints each sample's land cover over the ground. The game draws the same rings: the server
+bakes them into one render-only ground shape (`server/areamesh.py`, `terrain_msg` "ground") that the mod
+lays over its terrain block (`terrain.setGround`), and `surface.paint_ground_pads` leaves the paved
+samples to it, so the terrain's 1 m layer maps never show the staircase. The game's own terrain textures
+live in the game install, which the viewer need not have, so the textures here are made in the page. The
+**Ground surfaces** switch turns the overlay and the area meshes off.
 
 ## How it gets the same bytes
 

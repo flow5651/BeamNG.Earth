@@ -13,6 +13,11 @@ the viewer already shows (the beamng repo's `src/sources/twogis/features.mjs`):
     paved/square                                                     -> PAVERS  (paver tiles)
     asphalt                                                          -> ASPHALT
 
+The grass is painted into the layer maps; the paved areas are not (surface.paint_ground_pads paints
+them only to identify the samples, then puts them back to the land cover): they are drawn from their
+own polygons instead, since a 1 m mask cannot hold a straight edge. The rings go to the viewer
+(native/viewer/web/areas.js) and to the game's render-only ground shape (server/areamesh.py).
+
 The polygons are the exporter's `_data/2gis-areas.geojson` (the beamng repo's
 `src/tools/twogis-areas.mjs`); without the file the feature is simply off. The file is
 read once per process and the painters are a pure function of it: the same dataset always
@@ -199,6 +204,54 @@ def ordered(la0, la1, lo0, lo1):
         items.append((_ring_area(la, lo), la, lo, name))
     items.sort(key=lambda it: it[0], reverse=True)
     return [(la, lo, name) for _, la, lo, name in items]
+
+
+def _clip(poly, x0, y0, x1, y1):
+    """Sutherland–Hodgman: the part of a ring [[x, y], ...] inside the rectangle, or []."""
+    def cut_x(a, b, x):
+        return (x, a[1] + ((x - a[0]) / (b[0] - a[0])) * (b[1] - a[1]))
+
+    def cut_y(a, b, y):
+        return (a[0] + ((y - a[1]) / (b[1] - a[1])) * (b[0] - a[0]), y)
+    for inside, cut in ((lambda p: p[0] >= x0, lambda a, b: cut_x(a, b, x0)),
+                        (lambda p: p[0] <= x1, lambda a, b: cut_x(a, b, x1)),
+                        (lambda p: p[1] >= y0, lambda a, b: cut_y(a, b, y0)),
+                        (lambda p: p[1] <= y1, lambda a, b: cut_y(a, b, y1))):
+        if not poly:
+            return []
+        out = []
+        for i, a in enumerate(poly):
+            b = poly[(i + 1) % len(poly)]
+            if inside(a):
+                out.append(a)
+            if inside(a) != inside(b):
+                out.append(cut(a, b))
+        poly = out
+    return poly
+
+
+def local_rings(frame, la0, la1, lo0, lo1, x0, y0, size, groups=("pavers", "asphalt")):
+    """[(group, [[x, y], ...])] of the rings in the box, in block-local metres (x east, y north, the
+    block's south-west corner at (x0, y0) in `frame`'s ENU), clipped to [0, size]^2 and rounded to
+    1 cm. `groups` picks the material groups (ordered: the same rings, the same order, the mask
+    painters use). The mesh drawn from these is the polygon's own line; the cover made from them
+    clears the mask's raster edge beneath it. Never raises: no dataset is simply no rings."""
+    out = []
+    for la, lo, name in ordered(la0, la1, lo0, lo1):
+        if name not in groups:
+            continue
+        e, n, _ = frame.geodetic_to_enu(np.asarray(la, np.float64), np.asarray(lo, np.float64), 0.0)
+        ring = [[round(float(a - x0), 2), round(float(b - y0), 2)] for a, b in zip(e, n)]
+        ring = _clip(ring, 0.0, 0.0, size, size)
+        pts = []
+        for x, y in ring:
+            if not pts or [x, y] != pts[-1]:
+                pts.append([x, y])
+        if len(pts) >= 2 and pts[0] == pts[-1]:      # (the GeoJSON ring's closing point)
+            pts.pop()
+        if len(pts) >= 3:
+            out.append((name, pts))
+    return out
 
 
 def digest(la0, la1, lo0, lo1):

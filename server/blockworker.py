@@ -30,6 +30,7 @@ import dnp
 import secrossings
 import streetparking
 import blockcache
+import areamesh
 import dem as demmod
 import development as developmentmod
 import farfield
@@ -962,6 +963,8 @@ def _build(aid, lat, lon, hm_zoom, q, cx, cy, size, out_dir, name, ter_name=None
         stages["roadPaint"] = time.perf_counter() - t1
         idx = surfacemod.fold_layers(idx, land, heightmap.SQUARE, stages)   # (fewer layers: a cheaper swap)
         info["layers"] = surfacemod.write_masks(idx[::-1], out_dir, name[:-4])
+        info["areas"], info["ground"] = areamesh.export(out_dir, aid, cx, cy, frame, keep, size,
+                                                       info["zBase"], info["maxHeight"])
         info["surfaceComplete"] = complete and roads_complete
         info["roadsComplete"] = roads_complete
     if ter_name is not None:

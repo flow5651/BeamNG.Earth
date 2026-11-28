@@ -585,7 +585,30 @@ function M.hideGroundPlanes()
   end
 end
 
+-- The paved areas (2GIS pavers / asphalt) as one render-only mesh over the terrain (server areamesh.py):
+-- a TSStatic with collisionType None at the block's origin and zBase, its vertices at the block-local
+-- ground (the shape's own heights are relative to zBase, like the block's). The car drives on the .ter's
+-- surface under it (surface.paint_ground_pads leaves the mesh the paved samples' look: their 1 m layer
+-- maps cannot hold a straight diagonal edge). Called with every block install, so it is replaced each
+-- block; nil (or a missing shape) removes the previous one.
+local groundObj = nil
+function M.setGround(shape, x, y, z)
+  if groundObj then groundObj:delete(); groundObj = nil end
+  if type(shape) ~= 'string' or not FS:fileExists(shape) then return end
+  local o = createObject('TSStatic')
+  o:setField('shapeName', 0, shape)
+  o:setField('collisionType', 0, 'None')
+  o:setField('decalType', 0, 'None')
+  o:setField('dynamic', 0, 'true')      -- (no cached sun-shadow map redraw per block: roads.lua createWalk)
+  o.canSave = false
+  o:setPosition(vec3(x, y, z))
+  o:registerObject('')
+  scenetree.MissionGroup:addObject(o)
+  groundObj = o
+end
+
 function M.delete()
+  if groundObj then groundObj:delete(); groundObj = nil end
   local tb = M.get()
   if tb then tb:delete() end
 end

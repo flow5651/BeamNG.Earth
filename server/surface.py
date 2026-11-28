@@ -1875,8 +1875,18 @@ class Surface:
             log.debug("2GIS areas: %s: %s", type(e).__name__, e)
             areas = None
         if areas:
-            idx = paint_area_pads(idx, lat, lon,
-                                  [(la, lo, AREA_MATERIAL[name]) for la, lo, name in areas])
+            before = idx.copy()
+            painted = paint_area_pads(idx, lat, lon,
+                                      [(la, lo, AREA_MATERIAL[name]) for la, lo, name in areas])
+            # The paved areas are drawn as vector meshes from their own rings (the viewer: areas.js; the
+            # game: areamesh.py's ground .cdae), because the terrain's 1 m layer maps cannot hold a
+            # straight diagonal edge. Their samples go back to the land cover they were painted over, so
+            # the raster edge never shows beside the mesh. Grass areas stay (the game's GroundCover
+            # grows its 3D grass on them, and a grass edge is organic anyway).
+            changed = painted != before
+            paved = changed & np.isin(painted, (PAVERS, ASPHALT))
+            painted[paved] = before[paved]
+            idx = painted
         return idx
 
     def fuel_pads(self, lat, lon):
