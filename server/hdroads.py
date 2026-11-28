@@ -641,6 +641,29 @@ def chunks(frame, tx, ty, box, elev, country=None):
         z = np.asarray(elev(la, lo), np.float64)
         out.append({"m": ASPHALT["m"], "w": 0.0, "tl": ASPHALT["tl"], "p": ASPHALT["p"], "n": [],
                     "poly": np.column_stack((fill[:, :2], z)).tolist()})
+    # The junctions the solver left unfilled. Its corner needs a sidewalk on both roads (has_walk: the model's
+    # one-lane/yard roads have none) and never spans the two halves of one road, so a junction whose through road
+    # is split there stays open: the node sits at the crossing, a little off a merged road's centreline, and the
+    # halves bend to it, leaving the ground through the wedge between them (the user's ix1432, 2026-11-27). The
+    # model's own mouth ring is that junction's asphalt, so fill it where no corner did. A filled junction keeps
+    # the solver's fills -- the ring would paint asphalt over its sidewalk returns.
+    all_rings = _frame_junctions(frame)
+    if all_rings:
+        nodes = np.asarray([ring[0] for ring, _rids in all_rings], np.float64)
+        filled = np.zeros(len(all_rings), bool)
+        for c in corners:
+            fill = c.get("fill")
+            if fill is None:
+                continue
+            ctr = np.asarray(fill, np.float64)[:, :2].mean(axis=0)
+            filled[int(np.argmin(((nodes - ctr) ** 2).sum(axis=1)))] = True
+        for i, (ring, _rids) in enumerate(all_rings):
+            if filled[i] or len(ring) < 4 or not _bbox_hits(ring, clip):
+                continue
+            la, lo, _ = frame.enu_to_geodetic(ring[:, 0], ring[:, 1], 0.0)
+            z = np.asarray(elev(la, lo), np.float64)
+            out.append({"m": ASPHALT["m"], "w": 0.0, "tl": ASPHALT["tl"], "p": ASPHALT["p"], "n": [],
+                        "poly": np.column_stack((ring[:, :2], z)).tolist()})
     # the model's crosswalks (its `markings` array is empty, but the pedestrian routes carry the zebra crossings):
     # a band of the junctions.CROSSWALK material across the road, the OSM path's own crosswalk chunk.
     for line in _frame_crossings(frame):

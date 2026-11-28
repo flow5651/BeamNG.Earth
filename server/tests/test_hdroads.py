@@ -408,6 +408,38 @@ def _cross_model(frame, mouth=8.7, half=3.5):
                                "cuts": cuts}]}
 
 
+def _t_geojson(frame, mouth=8.7, length=40.0, half=7.0, side_w=3.5, side_half=1.75):
+    """A T: a two-way street (class 6, with sidewalks) running E-W, trimmed at both mouths, and a class-8 side
+    road (no sidewalk) coming from the south, as the model leaves them. The node is on both centrelines."""
+    legs = {"EWW": ((-mouth, 0.0), (-mouth - length, 0.0)),
+            "EWE": ((mouth, 0.0), (mouth + length, 0.0)),
+            "S": ((0.0, -mouth), (0.0, -mouth - length))}
+    cls = {"EWW": 6, "EWE": 6, "S": 8}
+    wid = {"EWW": half * 2, "EWE": half * 2, "S": side_w}
+    lane = {"EWW": 2, "EWE": 2, "S": 1}
+    feats = []
+    for rid, (a, b) in legs.items():
+        e = np.array([a[0], b[0]])
+        n = np.array([a[1], b[1]])
+        lat, lon, _ = frame.enu_to_geodetic(e, n, np.zeros(2))
+        feats.append({"type": "Feature",
+                      "properties": {"kind": "hd_road", "id": rid, "road_class": str(cls[rid]),
+                                     "width_m": wid[rid], "lanes": lane[rid], "oneway": False},
+                      "geometry": {"type": "LineString",
+                                   "coordinates": [[float(lo), float(la)] for la, lo in zip(lat, lon)]}})
+    return {"type": "FeatureCollection", "features": feats}
+
+
+def _t_model(frame, mouth=8.7, half=7.0, side_half=1.75):
+    """The T's mouths in the model's local metres (the node on both centrelines)."""
+    cuts = [{"road": "EWW", "left": [-mouth, half], "right": [-mouth, -half]},
+            {"road": "EWE", "left": [mouth, half], "right": [mouth, -half]},
+            {"road": "S", "left": [side_half, -mouth], "right": [-side_half, -mouth]}]
+    return {"origin": {"lon0": frame.lon0, "lat0": frame.lat0}, "roads": [],
+            "intersections": [{"id": "ix0", "point": [0.0, 0.0], "roads": ["EWW", "EWE", "S"],
+                               "cuts": cuts}]}
+
+
 class CornersTest(unittest.TestCase):
     """The junction of the model's roads is built by the standard solver (`junctions.find`), as the OSM roads get
     theirs: first the roads are made continuous to the shared node (`_continuous_roads`: the model trims them at
@@ -513,6 +545,41 @@ class CornersTest(unittest.TestCase):
         self._write(_cross_geojson(self.frame), None)
         corners, _jcuts, _jlines = self._furniture()
         self.assertEqual(corners, [])
+
+    def _chunks(self):
+        flat = lambda la, lo: np.zeros(np.shape(la))     # noqa: E731  (the ground is flat in the test)
+        return hdroads.chunks(self.frame, 0, 0, (-60.0, -60.0, 60.0, 60.0), flat, country="RU")
+
+    def test_a_filled_four_way_keeps_the_solvers_fills(self):
+        """The model's ring must not be laid over a junction the solver already fills: it would paint asphalt over
+        the corner's sidewalk return. A four-way of streets keeps exactly its four corner fills."""
+        self._write(_cross_geojson(self.frame), _cross_model(self.frame))
+        poly = [c for c in self._chunks() if c.get("poly")]
+        self.assertEqual(len(poly), 4, "the four solver corner fills, no ring")
+
+    def test_an_unfilled_junction_gets_the_models_mouth_ring(self):
+        """A side road without a sidewalk (class 8) gives the solver no corner (has_walk), and the two halves of a
+        through road are never cornered together, so such a junction stays open: the ground shows through the
+        wedge where the halves bend to the node. The model's own mouth ring is that junction's asphalt."""
+        self._write(_t_geojson(self.frame), _t_model(self.frame))
+        corners, _jcuts, _jlines = self._furniture()
+        self.assertEqual(corners, [], "a class-8 arm gives the solver no corner")
+        polys = [np.asarray(c["poly"], np.float64) for c in self._chunks() if c.get("poly")]
+        self.assertTrue(polys, "the ring fills the junction the solver left open")
+
+        def inside(pt, poly):
+            x, y = pt
+            px, py = poly[:, 0], poly[:, 1]
+            ins, j = False, len(poly) - 1
+            for i in range(len(poly)):
+                if ((py[i] > y) != (py[j] > y)) and (
+                        x < (px[j] - px[i]) * (y - py[i]) / ((py[j] - py[i]) or 1e-12) + px[i]):
+                    ins = not ins
+                j = i
+            return ins
+
+        self.assertTrue(any(inside((0.0, -4.5), p) for p in polys), "the side mouth's asphalt is filled")
+        self.assertTrue(any(inside((3.0, -3.0), p) for p in polys), "the corner between the street and the arm")
 
 
 if __name__ == "__main__":
