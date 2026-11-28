@@ -46,7 +46,7 @@ import seatiles
 
 log = logging.getLogger("earthd.grading")
 
-VERSION = 2
+VERSION = 3             # (3: Russia's town sidewalks widened to the houses keep the ground flat: RU_WALK_MAX_M)
 PROFILE_STEP = 2.0          # m between profile samples
 SIGMA_M = 12.0              # m, profile smoothing of built roads
 # ... and of motorways and trunks: real ones keep long, gentle grades, and 12 m kept every bump of the elevation data in
@@ -117,6 +117,14 @@ EXTRAP_M = float(os.environ.get("BNE_GRADE_EXTRAP", "4"))             # m a segm
 STEEP_RUN = 0.5
 STEEP_T_MIN = 1.5
 SIDEWALK_MARGIN_M = 0.5     # m of flat ground beyond a sidewalk (roads.SIDEWALK_CLASSES)
+# Russia (only there): a town street's sidewalk runs out to the houses' walls, not just a city block's shopfronts
+# (streetfront.city_frontage, russia: streetfront.RU_WALK_MAX). The grading is planned per cell, before a tile widens
+# its walks, so the flat core must cover the widest slab the widening can make: RU_WALK_MAX_M + SIDEWALK_MARGIN_M.
+# Plans are made without the land cover (roads.road_specs with urban_fn None: Spec.urban is False, as "taken as urban
+# for every built road"), so the widening cannot be told a town's street from a village's: both may have the sidewalk
+# to the houses, and both get it; a lane of a class without sidewalks keeps its verge. Kept equal to
+# streetfront.RU_WALK_MAX by test_grading.ShoulderTest.
+RU_WALK_MAX_M = 12.0
 LONG_PART_M = 3000.0        # a road part longer than this is planned per cell, only within CLIP_MARGIN_M of the cell
 CLIP_MARGIN_M = 400.0
 PLAN_THREADS = 4            # cells planned at once (_plan_missing)
@@ -1010,7 +1018,8 @@ def plan_roads(frame, parts, elev, abut=None, ext=None, pins=None, cuts=True, co
         bank_xy = np.concatenate([bank_before, xy, bank_after])
         p = _plan(xy, zx, spec, ab, (nb, na), step, bank_xy=bank_xy,
                   bank_ext=(len(bank_before), len(bank_after)),
-                  banked=not (RING_LEVEL_ON and rings is not None and rings[j]), coarse=coarse)
+                  banked=not (RING_LEVEL_ON and rings is not None and rings[j]), coarse=coarse,
+                  country=walk_country(lonlat, spec))
         # (road roughness, PR #639 by subformatdnb: off unless BNE_BUMPS > 0; cached plans keep whatever they were
         # planned with, so a change takes effect on places planned after it)
         out.append(bumps.apply(frame, p, spec, ab) if bumps.SCALE > 0 else p)
@@ -1285,10 +1294,10 @@ def dirt_bumps(xy, spec, n, ext=(0, 0), step=PROFILE_STEP):
 
 
 def _plan(xy, z, spec, abut=(False, False), ext=(0, 0), step=PROFILE_STEP, bank_xy=None, bank_ext=None, banked=True,
-          coarse=False):
+          coarse=False, country=None):
     """ext: (before, after), samples of z past the part's ends (plan_roads): smoothed with it, then dropped. step: m
     between the samples. bank_xy: the matching extended geometry, trimmed after the curvature/runoff pass. banked
-    False: level across (a roundabout's ring)."""
+    False: level across (a roundabout's ring). country: the road's country, for shoulder (Russia's town sidewalks)."""
     built = spec.kind in roadsmod.BUILT
     zs = smooth_profile(median_profile(z, step, MEDIAN_M if built else DIRT_MEDIAN_M), step,
                         profile_sigma(spec, coarse))[ext[0]:len(z) - ext[1]]
@@ -1328,7 +1337,7 @@ def _plan(xy, z, spec, abut=(False, False), ext=(0, 0), step=PROFILE_STEP, bank_
     if spec.median:             # a divided road's carriageway: never over the other one
         width = max(spec.width, roadsmod.dual_cap(spec.median, width))
         paint = max(spec.width, roadsmod.dual_cap(spec.median, paint))
-    plan = Plan(xy[keep], zs[keep], width / 2 + shoulder(spec), abut, road_half=paint / 2)
+    plan = Plan(xy[keep], zs[keep], width / 2 + shoulder(spec, country), abut, road_half=paint / 2)
     plan.rank = grade_rank(spec)
     plan.max_wall = wall_max_h(spec)
     plan.steep = bool(getattr(spec, "mountain", False))
@@ -2098,8 +2107,26 @@ def set_widen(p, widen):
         p.bbox = (xy[:, 0].min() - pad, xy[:, 1].min() - pad, xy[:, 0].max() + pad, xy[:, 1].max() + pad)
 
 
-def shoulder(spec):
-    """Metres of flat ground beyond the carriageway edge, on each side."""
+def _walk_class(spec):
+    """Does the spec's class get a town sidewalk (roads.SIDEWALK_CLASSES, or a slow two-way trunk's)? Its reach is then
+    the sidewalk's, the one Russia widens out to the houses. (The plans' specs have urban False: see RU_WALK_MAX_M.)"""
+    return spec.cls in roadsmod.SIDEWALK_CLASSES or (spec.cls == "trunk" and (not spec.oneway
+                                                                             or roadsmod._arterial(spec)))
+
+
+def _ru_sidewalk(spec, reach, country):
+    """reach widened to cover Russia's sidewalk to the houses, when country is RU and the spec is a built road whose
+    class gets a sidewalk (streetfront.RU_WALK_MAX): the ground stays flat under the slab city_frontage widens out to
+    the walls (the user, 2026-11-27: the sidewalk must not be buried by the ground beyond the graded shoulder)."""
+    if country == "RU" and spec.kind in roadsmod.BUILT and _walk_class(spec):
+        return max(reach, RU_WALK_MAX_M + SIDEWALK_MARGIN_M)
+    return reach
+
+
+def shoulder(spec, country=None):
+    """Metres of flat ground beyond the carriageway edge, on each side. country: the road's country (europewalks.
+    country_for), Russia's town sidewalks widened to the houses (streetfront.city_frontage) needing the ground flat
+    that far out; None: the class rules alone."""
     if spec.kind not in roadsmod.BUILT:
         return 0.0
     if getattr(spec, "mountain", False):        # (a pass road between its wall and its parapet: roads._mountain_roads)
@@ -2108,16 +2135,31 @@ def shoulder(spec):
     if street is not None:
         attached = [w.width + SIDEWALK_MARGIN_M for _, w in street.walks() if w.setback == 0.]
         if attached:
-            return max(attached)
+            return _ru_sidewalk(spec, max(attached), country)
         if spec.urban:
             return SHOULDER_M
         # (a rural lane's street context with no sidewalk: its own small verge below)
     if not spec.urban and spec.cls in RURAL_MINOR_CLASSES:
-        return RURAL_MINOR_SHOULDER_M
-    if spec.cls in roadsmod.SIDEWALK_CLASSES or (spec.cls == "trunk" and (not spec.oneway
-                                                                          or roadsmod._arterial(spec))):
-        return spec.walk + SIDEWALK_MARGIN_M
+        # (in Russia a residential / unclassified / living street may have its sidewalk to the houses: the plans
+        # cannot tell it from a village's street, and both get it; a service lane keeps its verge: no sidewalk class)
+        return _ru_sidewalk(spec, RURAL_MINOR_SHOULDER_M, country)
+    if _walk_class(spec):
+        return _ru_sidewalk(spec, spec.walk + SIDEWALK_MARGIN_M, country)
     return SHOULDER_M
+
+
+def walk_country(lonlat, spec):
+    """The country of a part (lonlat (k, 2) lon/lat, europewalks.country_for) for shoulder, or None where the spec
+    cannot take Russia's widened sidewalk (not a built road of a sidewalk class, so only Russia's are: streetfront.
+    city_frontage). Asked only where it can matter (the border lookup is cheap but not free)."""
+    if not (spec.kind in roadsmod.BUILT and _walk_class(spec)):
+        return None
+    import europewalks
+    ll = np.asarray(lonlat, np.float64)
+    if not len(ll):
+        return None
+    lon, lat = ll[len(ll) // 2, :2]
+    return europewalks.country_for(float(lon), float(lat))
 
 
 def _twin_trimmed(secs):
@@ -5043,7 +5085,7 @@ class _Planner:
                 cls = getattr(sp, "cls", None)
                 bcls.append(cls + "_link" if cls is not None and _is_link(sp) else cls)
             else:
-                ground_l.append((line, sp.width / 2 + shoulder(sp), sp.cls))
+                ground_l.append((line, sp.width / 2 + shoulder(sp, walk_country(ring, sp)), sp.cls))
                 ground_ids.append((fid, j, profile_sigma(sp), MEDIAN_M if sp.kind in roadsmod.BUILT else DIRT_MEDIAN_M))
                 ground_link.append(_is_link(sp))
         rail_xy, rail_gxy = [], []

@@ -642,6 +642,53 @@ class ShoulderTest(unittest.TestCase):
         self.assertEqual(grading.shoulder(roads.Spec(6.0, "paved", False, "motorway")), grading.SHOULDER_M)
         self.assertEqual(grading.shoulder(roads.Spec(4.0, "dirt", False, "track")), 0.0)
 
+    def test_a_russian_town_sidewalk_keeps_the_ground_flat_to_the_houses(self):
+        # (the user, 2026-11-27: Russia's sidewalk runs out to the houses (streetfront.city_frontage, RU_WALK_MAX) and
+        # the ground beyond the graded shoulder rose over the widened slab. The flat core covers the widest slab there.)
+        wide = grading.RU_WALK_MAX_M + grading.SIDEWALK_MARGIN_M
+        res = roads.Spec(6.0, "paved", True, "residential")
+        self.assertEqual(grading.shoulder(res, "RU"), wide)
+        self.assertEqual(grading.shoulder(res, "FR"), grading.shoulder(res, None), "only Russia widens the core")
+        self.assertEqual(grading.shoulder(res), res.walk + grading.SIDEWALK_MARGIN_M)
+        # (the plans' specs are made without the land cover: urban False, as "taken as urban for every built road".
+        # A village's street has its sidewalk to the houses too, and the plan cannot tell it from a town's.)
+        self.assertEqual(grading.shoulder(roads.Spec(6.0, "paved", False, "residential"), "RU"), wide)
+        self.assertEqual(grading.shoulder(roads.Spec(6.0, "paved", False, "residential"), "FR"),
+                         grading.RURAL_MINOR_SHOULDER_M)
+        # (a lane of a class without sidewalks keeps its verge; a pass road and an unpaved road are not widened)
+        self.assertEqual(grading.shoulder(roads.Spec(4.0, "paved", False, "service"), "RU"),
+                         grading.RURAL_MINOR_SHOULDER_M)
+        self.assertEqual(grading.shoulder(roads.Spec(3.5, "dirt", True, "track"), "RU"), 0.0)
+
+    def test_only_a_sidewalk_class_takes_the_ru_widening(self):
+        # (the widened core is the sidewalk's, so classes without one keep the class rules even in Russia)
+        self.assertFalse(grading._walk_class(roads.Spec(6.0, "paved", False, "motorway")))
+        self.assertFalse(grading._walk_class(roads.Spec(6.0, "paved", False, "service")))
+        self.assertTrue(grading._walk_class(roads.Spec(6.0, "paved", False, "residential")))
+        self.assertTrue(grading._walk_class(roads.Spec(6.0, "paved", False, "tertiary")))
+
+    def test_the_ru_widening_matches_streetfront(self):
+        import streetfront
+        self.assertEqual(grading.RU_WALK_MAX_M, streetfront.RU_WALK_MAX,
+                         "grading and streetfront must widen to the same slab")
+
+    def test_grade_points_flat_under_the_russian_sidewalk(self):
+        # (the plan's core reaches past the old shoulder and grade_points keeps it flat: 11 m out, past the ~6 m the
+        # class rules give, the ground is at the road's level, not the hillside's. urban False: the plans' specs)
+        xy = np.stack([np.linspace(-200.0, 200.0, 200), np.zeros(200)], axis=1)
+        sp = roads.Spec(6.0, "paved", False, "residential")
+        wide = grading._plan(xy, np.zeros(200), sp, country="RU")
+        narrow = grading._plan(xy, np.zeros(200), sp)
+        self.assertGreater(wide.half, narrow.half)
+        self.assertAlmostEqual(wide.half - narrow.half,
+                               grading.RU_WALK_MAX_M + grading.SIDEWALK_MARGIN_M - grading.RURAL_MINOR_SHOULDER_M,
+                               places=6)
+        xs, ys = np.zeros(2), np.array([11.0, 30.0])
+        base = slope_ground(xs, ys)
+        out = grading.grade_points(xs, ys, base, [wide])
+        self.assertLess(abs(float(out[0])), 0.3, "11 m out: inside the widened core, at the road's level")
+        self.assertAlmostEqual(float(out[1]), float(base[1]), delta=0.5, msg="30 m out: back to the hillside")
+
 
 class FakeMD:
     def __init__(self, feats):
