@@ -222,6 +222,11 @@ POLICIES = {
     # map's first views waited on 4,648 deferred EOX requests and used 23,258 of the 30,000 by mid-morning)
     "tiles.maps.eox.at": HostPolicy(rate=40.0, burst=160.0, max_conc=24, daily_budget=80000,
                                     allow_prefetch=True, offline_ok=True, miss_ttl=90 * DAY, **TILE_HOST),
+    # Yandex Maps satellite tiles (imagery.py "yandex": the ground's base layer in Russia, the user 2026-11-26). A
+    # free public tile service (no key) run on the sat01-04 mirrors; the source uses one of them. A base layer is
+    # wanted ahead of the player, so prefetch is allowed, but keep a modest rate so a single host is not hammered.
+    "sat01.maps.yandex.net": HostPolicy(rate=20.0, burst=80.0, max_conc=12, daily_budget=50000,
+                                        allow_prefetch=True, offline_ok=True, miss_ttl=90 * DAY, **TILE_HOST),
     # (a tile not in Cloudflare's edge cache takes ~1 s before its first byte: requests in flight set the rate)
     "tiles.mapterhorn.com": HostPolicy(rate=50.0, burst=200.0, max_conc=32, daily_budget=80000,
                                        allow_prefetch=True, offline_ok=True, revalidate_after=180 * DAY,
@@ -459,6 +464,8 @@ ROLES = {
     "apps.geo.fpac.usda.gov": "detailed US aerial photos (NAIP, second source); coarser photos meanwhile",
     "mdgeodata.md.gov": "Maryland's 6-inch aerial photos; coarser photos meanwhile",
     "tiles.maps.eox.at": "worldwide satellite photos; new ground outside the detailed-photo regions may stay plain",
+    "sat01.maps.yandex.net": "detailed satellite photos (Yandex, the ground's base layer); coarser satellite photos "
+                             "meanwhile",
     "tiles.mapterhorn.com": "terrain heights; new places use the coarser backup meanwhile",
     "download.mapterhorn.com": "detailed terrain heights (second source) and the list of where they exist; new places "
                                "may load slower",

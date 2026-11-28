@@ -146,6 +146,10 @@ class Source:
     # ((zoom, |latitude| limit), ...): that zoom's tiles exist only within the limit (the Sentinel-2 z14 packs to 50
     # degrees: cdn.json "max_lat"); farther out the source's finest zoom is the next coarser one (zoom_caps)
     zoom_max_lat: tuple = ()
+    # The source's own tile grid when it is not Web-Mercator ("yandex": EPSG:3395, the elliptical Mercator its
+    # {z}/{x}/{y} URLs use). _download reprojects each tile into the requested 3857 tile, so every consumer
+    # (the render warp, the map, roadsurf) reads an ordinary Web-Mercator tile; "" for a Web-Mercator XYZ source.
+    projection: str = ""
 
 
 SOURCES = {
@@ -159,6 +163,18 @@ SOURCES = {
                       14, "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH (Contains modified "
                           "Copernicus Sentinel data 2016 & 2017), CC BY 4.0"),
 }
+# Yandex Maps satellite imagery (the "yandex" source; the user, 2026-11-26: the ground's base layer). Its tiles are
+# EPSG:3395 (elliptical Mercator, WGS84), not Web-Mercator: X is the usual lon grid, Y differs by up to ~30 tiles at
+# z15. A "projection" source, so _download_projected samples the elliptical tiles into the requested 3857 tile and
+# every consumer reads an ordinary one. Public tile service, no key; the finest zoom whose detail is real is 19
+# (Yandex serves z20/z21 as z19 enlarged). A free tile service: a modest rate, still with prefetch (a base layer is
+# wanted ahead of the player). In DEFAULT_CHAIN ahead of the Sentinel-2 pair, so it draws the world's base wherever
+# no national service does (its tiles fall through to EOX where Yandex has none).
+YANDEX_URL = "https://sat01.maps.yandex.net/tiles?l=sat&lang=ru_RU&x={x}&y={y}&z={z}"
+YANDEX_ATTR = "Yandex Maps satellite imagery (Yandex)"
+YANDEX_E = 0.08181919084262149      # WGS84 eccentricity (mercator_px is the sphere; Yandex's Mercator is not)
+SOURCES["yandex"] = Source("yandex", YANDEX_URL, 19, YANDEX_ATTR, projection="yandex")
+YANDEX_TILES = Source("yandex-tiles", YANDEX_URL, 19, YANDEX_ATTR)     # the raw elliptical tiles (never in SOURCES)
 # NAIP (USDA aerial photography, 0.3-0.6 m, the flights the USGS layer above is made from at ~1.9 m),
 # at z17 only (~0.9 m): the block's base photo (1 m texels) and the nearest far tiles (L0 1 m, L-1
 # 0.5 m texels: capped at z17 so they use the tiles warm() fetched for the block; 0.5 m texels from
@@ -274,7 +290,7 @@ for _n, (_url, _attr, _bounds, _kind, _leaf) in imagery_regional.REGIONAL.items(
 SOURCES["bcortho"] = Source("bcortho", bcorthomod.URL, 17, bcorthomod.ATTRIBUTION, min_zoom=17, export=2, lazy=True,
                             bounds=(47.9, -130.1, 51.1, -121.9), nodata="black")
 DEFAULT_CHAIN = ("md6in", *imagery_regional.REGIONAL, *(("bcortho",) if os.environ.get("BNE_BCORTHO", "1") != "0" else ()),
-                 "naipusda", "naip", "usgs", "eox2023", "eox2016")
+                 "naipusda", "naip", "usgs", "yandex", "eox2023", "eox2016")
 # The line the mod shows (V1_3_SPEC §C), for the default chain: every source's own credit, EOX's in
 # its June 2026 wording (docs/research/2026-10-10-rate-limits.md: "EOxCloudless https://cloudless.eox.at
 # by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2023)", 2016: "... 2016 & 2017").
@@ -350,6 +366,20 @@ def mercator_px(lat, lon, z):
     w = TILE * 2 ** z
     x = (np.asarray(lon, np.float64) / 360.0 + 0.5) * w
     y = (0.5 - dnp.arcsinh(dnp.tan(np.radians(lat))) / (2 * np.pi)) * w
+    return x, y
+
+
+def yandex_px(lat, lon, z):
+    """Global pixel coordinates of lat/lon in Yandex's elliptical Mercator (EPSG:3395) tile grid at zoom z.
+    X is mercator_px's (Yandex's tiles share the longitude grid); Y is the ellipsoidal formula (the same forward
+    mapping as the beamng provider's latToTileY, src/core/mercator.mjs), which differs from the sphere by up to
+    ~30 tiles at z15 -- sampling a Yandex tile with mercator_px's Y would read it tens of pixels off."""
+    w = TILE * 2 ** z
+    x = (np.asarray(lon, np.float64) / 360.0 + 0.5) * w
+    phi = np.radians(np.asarray(lat, np.float64))
+    s = np.sin(phi)
+    y = (1.0 - np.log(np.tan(np.pi / 4 + phi / 2)
+                      * np.power((1.0 - YANDEX_E * s) / (1.0 + YANDEX_E * s), YANDEX_E / 2)) / np.pi) / 2.0 * w
     return x, y
 
 
@@ -737,6 +767,8 @@ class Imagery:
             return self._download_export(src, z, x, y)
         if src.pack:
             return self._download_pack(src, z, x, y)
+        if src.projection:
+            return self._download_projected(src, z, x, y)
         url = src.url.format(z=z, x=x, y=y, ty=(1 << z) - 1 - y)     # {ty}: a TMS cache's flipped row
         if self.fetcher.miss_alive(miss, url):
             return None
@@ -942,6 +974,68 @@ class Imagery:
         if misses:
             missindex.record(misses, self.disk)
         return out
+
+    def _download_projected(self, src, z, x, y):
+        """A projected source's tile (src.projection: "yandex", EPSG:3395 elliptical Mercator): the source's own
+        tiles sampled at this request's 3857 tile's texels, so every consumer (the render warp, maptiles' crop,
+        roadsurf's z17 photos) reads an ordinary Web-Mercator tile. X needs no remap (Yandex shares the longitude
+        grid); Y goes through the ellipsoidal inverse. None when the source's tiles do not cover the whole tile (a
+        miss remembered: the next source fills it)."""
+        path, miss = self._paths(src, z, x, y)
+        n = 1 << z
+        bx0, by0, bx1, by1 = mercator_bbox(z, x, y)
+        xs = bx0 + (np.arange(TILE) + 0.5) * (bx1 - bx0) / TILE     # output column centres (EPSG:3857 x)
+        ys = by1 - (np.arange(TILE) + 0.5) * (by1 - by0) / TILE     # ... and rows, row 0 north
+        lon = np.degrees(xs / R_MERC)
+        lat = np.degrees(2.0 * np.arctan(np.exp(ys / R_MERC)) - np.pi / 2.0)
+        fx, fy = yandex_px(lat, lon, z)                            # the same points in the source's own grid
+        tx = int(np.floor(fx[0] / TILE)) % n
+        ty0 = max(0, int(np.floor(fy.min() / TILE)))
+        ty1 = min(n - 1, int(np.floor(fy.max() / TILE)))
+        if ty1 < ty0:
+            missindex.record(miss, self.disk)
+            self._count(src.name + ":404")
+            return None
+        h = (ty1 - ty0 + 1) * TILE
+        mos = np.zeros((h, TILE, 3), np.uint8)
+        mask = np.zeros((h, TILE), bool)
+        for ty in range(ty0, ty1 + 1):
+            data = self._download(YANDEX_TILES, z, tx, ty)
+            if data is None:
+                continue
+            a = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+            if a.shape[:2] != (TILE, TILE):
+                a = np.asarray(Image.fromarray(a).resize((TILE, TILE), Image.BILINEAR))
+            r = (ty - ty0) * TILE
+            mos[r:r + TILE] = a
+            mask[r:r + TILE] = True
+        mx = fx - tx * TILE
+        my = fy - ty0 * TILE
+        cix = np.clip(np.floor(mx).astype(np.int64), 0, TILE - 2)[None, :]      # (1, TILE)
+        rjy = np.clip(np.floor(my).astype(np.int64), 0, h - 2)[:, None]         # (TILE, 1)
+        dx = np.clip(mx - cix[0], 0.0, 1.0)[None, :, None]
+        dy = np.clip(my - rjy[:, 0], 0.0, 1.0)[:, None, None]
+        cix1, rjy1 = cix + 1, rjy + 1
+        if not (mask[rjy, cix] & mask[rjy, cix1] & mask[rjy1, cix] & mask[rjy1, cix1]).all():
+            missindex.record(miss, self.disk)       # a source tile is missing: the whole 3857 tile is, cleanly
+            self._count(src.name + ":404")
+            return None
+        m = mos.astype(np.float32)
+        top = m[rjy, cix] + (m[rjy, cix1] - m[rjy, cix]) * dx
+        bot = m[rjy1, cix] + (m[rjy1, cix1] - m[rjy1, cix]) * dx
+        out = np.clip(np.rint(top + (bot - top) * dy), 0, 255).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(out).save(buf, "JPEG", quality=92)
+        data = buf.getvalue()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        staging.replace_cached(tmp, path)
+        self.disk.wrote(path, len(data))
+        missindex.clear(miss, self.disk)
+        self._count(src.name + ":net")
+        return data
 
     def raw(self, src, z, x, y, kind="demand"):
         """A source tile's bytes as served (disk cache, else the network; in the calling thread), None where the

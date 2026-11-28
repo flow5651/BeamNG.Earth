@@ -1426,8 +1426,8 @@ class PictureDdsTest(unittest.TestCase):
 class NetworkImageryTest(unittest.TestCase):
     """Real sources (a handful of tiles, cached across runs)."""
 
-    def render(self, lat, lon, size=256.0, px=64):
-        im = imagery.Imagery(CACHE)
+    def render(self, lat, lon, size=256.0, px=64, chain=imagery.DEFAULT_CHAIN):
+        im = imagery.Imagery(CACHE, chain)
         try:
             return im.render(g.EnuFrame(lat, lon), -size / 2, -size / 2, size, px)
         except imagery.ImageryError as e:
@@ -1441,12 +1441,17 @@ class NetworkImageryTest(unittest.TestCase):
         self.assertGreater(rgb.std(), 5)
 
     def test_outside_us_falls_back_to_eox(self):
-        rgb, used = self.render(48.0, 70.0)             # Kazakhstan: no regional source either
+        rgb, used = self.render(48.0, 70.0, chain=("eox2023", "eox2016"))     # Kazakhstan, only the satellite sources
         self.assertEqual(set(used), {"eox2023"})
         self.assertGreater(rgb.std(), 5)
 
+    def test_outside_us_uses_the_yandex_base(self):
+        rgb, used = self.render(48.0, 70.0, chain=("yandex",))     # Kazakhstan: Yandex covers the CIS in detail
+        self.assertEqual(set(used), {"yandex"})
+        self.assertGreater(rgb.std(), 5)
+
     def test_open_ocean(self):
-        rgb, used = self.render(30.0, -140.0, size=4096.0)
+        rgb, used = self.render(30.0, -140.0, size=4096.0, chain=("eox2023", "eox2016"))
         # EOX's open-sea blue: EOX 2023 serves it on a fresh cache (its sea is the picture, not a blank: e2ff61f5); a
         # cache holding an older run's blank verdict for its tiles takes EOX 2016's, the same blue
         self.assertTrue(used and set(used) <= {"eox2023", "eox2016"}, used)

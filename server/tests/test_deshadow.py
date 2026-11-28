@@ -670,7 +670,8 @@ class SeededImagery(imagery.Imagery):
 def golden(**kw):
     h = hashlib.sha256()
     with tempfile.TemporaryDirectory() as d:
-        im = SeededImagery(d, **kw)
+        kw.setdefault("chain", ("usgs", "eox2023", "eox2016"))     # (not DEFAULT_CHAIN: the digest pins the
+        im = SeededImagery(d, **kw)                                #  correction code, not the source list)
         f = geodesy.EnuFrame(36.5785, -118.2923)
         for (x0, y0, size, px) in [(0, 0, 64, 256), (-12000, 300, 64, 256), (-2000, -3000, 512, 256),
                                    (-9000, 5000, 4096, 512), (-40000, -20000, 32768, 256)]:
