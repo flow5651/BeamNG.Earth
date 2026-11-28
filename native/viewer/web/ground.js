@@ -1,12 +1,13 @@
-// The drawn block's ground detail: the surface materials' textures laid over the block's ground
-// photo, as the game's detail mode does (server/surface.py writes one mask per material beside the
+// The drawn block's ground surfaces: grass, pavers and asphalt laid over the block's ground photo,
+// as the game's detail mode does (server/surface.py writes one mask per material beside the
 // heightmap; terrain_msg sends them as "layers" and "materials"). The masks carry the neutral
 // material names, never the provider: grass (lawn, golf too), pavers (brick, cobbles) and asphalt.
 //
 // The game's own terrain textures live in the game install, which the viewer need not have, so the
-// textures here are made in the page and tile by world metres. The overlay multiplies the ground
-// under it (THREE.MultiplyBlending): the photo keeps its colour, the texture adds the grain and the
-// joints, and samples that are neither grass, pavers nor asphalt are left exactly as they were.
+// textures here are made in the page and tile by world metres. The overlay is drawn as a normal
+// transparent surface: where the mask names a material it paints the material's colour and texture
+// over the ground (COVER of the way), so a park reads as grass and a square as slabs, not as the
+// photo with a faint grain over it. Samples that are neither grass, pavers nor asphalt stay clear.
 import * as THREE from 'three'
 
 // material group in the packed mask (a byte per sample: group * 85)
@@ -70,14 +71,6 @@ function canvas(size = SIZE) {
   return c
 }
 
-// the mean of a canvas's luminance in 0..1 (the overlay divides by it, so the photo's tone stays)
-function meanOf(ctx, size) {
-  const d = ctx.getImageData(0, 0, size, size).data
-  let s = 0
-  for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]
-  return Math.max(0.02, s / (d.length / 4) / 255)
-}
-
 function speckle(ctx, size, amp) {
   const img = ctx.getImageData(0, 0, size, size)
   const d = img.data
@@ -91,12 +84,12 @@ function speckle(ctx, size, amp) {
 }
 
 // short blades: dark and light strokes, wrapped at the tile's edges so the repeat has no seam
-function blades(ctx, size, n) {
+function blades(ctx, size, n, dark, light) {
   ctx.lineWidth = 1
   for (let k = 0; k < n; k++) {
     const x = Math.random() * size, y = Math.random() * size, hgt = 3 + Math.random() * 9
-    const tone = Math.random() < 0.5 ? 70 + Math.random() * 40 : 150 + Math.random() * 55
-    ctx.strokeStyle = `rgba(${tone | 0},${tone | 0},${tone | 0},0.7)`
+    const c = Math.random() < 0.5 ? dark : light
+    ctx.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},0.75)`
     for (const dx of [0, -size, size]) {
       ctx.beginPath()
       ctx.moveTo(x + dx, y)
@@ -108,40 +101,39 @@ function blades(ctx, size, n) {
 
 function grassCanvas() {
   const c = canvas(), g = c.getContext('2d')
-  g.fillStyle = '#818181'; g.fillRect(0, 0, SIZE, SIZE)
-  speckle(g, SIZE, 70)
-  blades(g, SIZE, SIZE * 5)
+  g.fillStyle = '#557a30'; g.fillRect(0, 0, SIZE, SIZE)
+  speckle(g, SIZE, 60)
+  blades(g, SIZE, SIZE * 5, [48, 74, 30], [131, 163, 84])
   return c
 }
 
 // a running-bond course of slabs: grout lines darker, each slab its own shade
 function paversCanvas() {
   const c = canvas(), g = c.getContext('2d')
-  g.fillStyle = '#4a4a4a'; g.fillRect(0, 0, SIZE, SIZE)          // grout
-  const T = SIZE / 4, G = 2
+  g.fillStyle = '#6a655f'; g.fillRect(0, 0, SIZE, SIZE)          // grout
+  const T = SIZE / 4, G = 3
   for (let row = 0; row < 4; row++) {
     const off = (row & 1) ? T / 2 : 0
     for (let col = -1; col < 5; col++) {
-      const shade = 110 + Math.random() * 42
+      const s = 158 + Math.random() * 46
       const x = col * T + off + G / 2, y = row * T + G / 2
-      g.fillStyle = `rgb(${shade | 0},${shade | 0},${shade | 0})`
+      g.fillStyle = `rgb(${s | 0},${(s - 6) | 0},${(s - 16) | 0})`
       g.fillRect(x, y, T - G, T - G)
-      // (the wrapped half-slab of an odd row)
-      if (x < 0) g.fillRect(x + SIZE, y, T - G, T - G)
+      if (x < 0) g.fillRect(x + SIZE, y, T - G, T - G)            // (the wrapped half-slab of an odd row)
       if (x + T > SIZE) g.fillRect(x - SIZE, y, T - G, T - G)
     }
   }
-  speckle(g, SIZE, 30)
+  speckle(g, SIZE, 24)
   return c
 }
 
 function asphaltCanvas() {
   const c = canvas(), g = c.getContext('2d')
-  g.fillStyle = '#808080'; g.fillRect(0, 0, SIZE, SIZE)
-  speckle(g, SIZE, 54)
-  for (let k = 0; k < 260; k++) {                     // the darker chips
-    const tone = 95 + Math.random() * 25
-    g.fillStyle = `rgb(${tone | 0},${tone | 0},${tone | 0})`
+  g.fillStyle = '#3b3e41'; g.fillRect(0, 0, SIZE, SIZE)
+  speckle(g, SIZE, 30)
+  for (let k = 0; k < 300; k++) {                     // the chips
+    const s = 48 + Math.random() * 34
+    g.fillStyle = `rgb(${s | 0},${s | 0},${(s - 3) | 0})`
     g.fillRect(Math.random() * SIZE, Math.random() * SIZE, 1 + Math.random() * 2, 1 + Math.random() * 2)
   }
   return c
@@ -150,78 +142,64 @@ function asphaltCanvas() {
 function texOf(c) {
   const t = new THREE.CanvasTexture(c)
   t.wrapS = t.wrapT = THREE.RepeatWrapping
-  t.colorSpace = THREE.NoColorSpace
+  t.colorSpace = THREE.SRGBColorSpace       // the shader samples it in linear, three decodes it
   t.anisotropy = 4
   t.userData.shared = true
   return t
 }
 
-/** The three detail textures and their means (made once per page). */
+/** The three surface textures (made once per page). */
 export function details() {
   if (_made) return _made
-  const grass = grassCanvas(), pavers = paversCanvas(), asphalt = asphaltCanvas()
-  _made = {
-    grass: texOf(grass), pavers: texOf(pavers), asphalt: texOf(asphalt),
-    mean: {
-      grass: meanOf(grass.getContext('2d'), SIZE),
-      pavers: meanOf(pavers.getContext('2d'), SIZE),
-      asphalt: meanOf(asphalt.getContext('2d'), SIZE),
-    },
-  }
+  _made = { grass: texOf(grassCanvas()), pavers: texOf(paversCanvas()), asphalt: texOf(asphaltCanvas()) }
   return _made
 }
 
 // m per repeat of each texture (the grain of a lawn, a slab, a road)
-export const TILE_M = { grass: 1.6, pavers: 2.0, asphalt: 4.0 }
-// how far the texture moves the photo's tone (1 = the texture's own contrast over its mean)
-export const STRENGTH = { grass: 0.62, pavers: 0.58, asphalt: 0.34 }
+export const TILE_M = { grass: 1.5, pavers: 1.8, asphalt: 4.0 }
+// how much of the ground the surface covers (1 = the photo is hidden, 0 = the photo only)
+export const COVER = { grass: 0.72, pavers: 0.82, asphalt: 0.5 }
 
-/** The overlay material: multiplies the ground by the detail texture the packed mask selects. */
+/** The overlay material: the mask picks the material, and the surface paints its colour and texture
+ * over the ground the given share of the way (a normal transparent pass; three decodes the textures
+ * and blends in the output colour space for us). */
 export function overlayMaterial(mask) {
   const d = details()
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uMask: { value: mask },
-      uGrass: { value: d.grass }, uPavers: { value: d.pavers }, uAsphalt: { value: d.asphalt },
-      uTile: { value: new THREE.Vector3(TILE_M.grass, TILE_M.pavers, TILE_M.asphalt) },
-      uMean: { value: new THREE.Vector3(d.mean.grass, d.mean.pavers, d.mean.asphalt) },
-      uStrength: { value: new THREE.Vector3(STRENGTH.grass, STRENGTH.pavers, STRENGTH.asphalt) },
-    },
-    vertexShader: `
-      varying vec2 vMaskUv;
-      varying vec2 vXZ;
-      void main() {
-        vMaskUv = uv;
-        vec4 w = modelMatrix * vec4(position, 1.0);
-        vXZ = w.xy;
-        gl_Position = projectionMatrix * viewMatrix * w;
-      }`,
-    fragmentShader: `
-      uniform sampler2D uMask, uGrass, uPavers, uAsphalt;
-      uniform vec3 uTile, uMean, uStrength;
-      varying vec2 vMaskUv;
-      varying vec2 vXZ;
-      float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-      void main() {
-        float g = texture2D(uMask, vMaskUv).r;
-        float d = 1.0, m = 1.0, s = 0.0;
-        if (g > 0.17 && g < 0.5) {
-          d = lum(texture2D(uGrass, vXZ / uTile.x).rgb); m = uMean.x; s = uStrength.x;
-        } else if (g >= 0.5 && g < 0.83) {
-          d = lum(texture2D(uPavers, vXZ / uTile.y).rgb); m = uMean.y; s = uStrength.y;
-        } else if (g >= 0.83) {
-          d = lum(texture2D(uAsphalt, vXZ / uTile.z).rgb); m = uMean.z; s = uStrength.z;
+  const mat = new THREE.MeshLambertMaterial({ transparent: true, depthWrite: false, fog: false })
+  mat.polygonOffset = true
+  mat.polygonOffsetFactor = -2
+  mat.polygonOffsetUnits = -4
+  mat.map = d.grass              // (only to have uv / vMapUv declared; the shader picks per sample)
+  mat.customProgramCacheKey = () => 'bne-ground'
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uMask = { value: mask }
+    shader.uniforms.uPavers = { value: d.pavers }
+    shader.uniforms.uAsphalt = { value: d.asphalt }
+    shader.uniforms.uTile = { value: new THREE.Vector3(TILE_M.grass, TILE_M.pavers, TILE_M.asphalt) }
+    shader.uniforms.uCover = { value: new THREE.Vector3(COVER.grass, COVER.pavers, COVER.asphalt) }
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vGroundXZ;')
+      .replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n  vGroundXZ = (modelMatrix * vec4(transformed, 1.0)).xy;')
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform sampler2D uMask, uPavers, uAsphalt;
+        uniform vec3 uTile, uCover;
+        varying vec2 vGroundXZ;`)
+      .replace('#include <map_fragment>', `
+        // map (grass) is sampled by the material; the mask picks which surface this sample is
+        float gGroup = texture2D(uMask, vMapUv).r;
+        float cover = 0.0;
+        if (gGroup > 0.17 && gGroup < 0.5) {
+          diffuseColor = texture2D(map, vGroundXZ / uTile.x); cover = uCover.x;
+        } else if (gGroup >= 0.5 && gGroup < 0.83) {
+          diffuseColor = texture2D(uPavers, vGroundXZ / uTile.y); cover = uCover.y;
+        } else if (gGroup >= 0.83) {
+          diffuseColor = texture2D(uAsphalt, vGroundXZ / uTile.z); cover = uCover.z;
+        } else {
+          diffuseColor = vec4(0.0);
         }
-        float f = m > 0.0 ? clamp(d / m, 0.4, 1.9) : 1.0;
-        f = mix(1.0, f, s);
-        gl_FragColor = vec4(vec3(f), 1.0);
-      }`,
-    transparent: true,
-    blending: THREE.MultiplyBlending,
-    depthWrite: false,
-    depthTest: true,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -4,
-  })
+        diffuseColor.a = cover;`)
+  }
+  return mat
 }

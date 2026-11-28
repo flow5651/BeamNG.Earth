@@ -437,7 +437,8 @@ export class World {
     const overlayGeo = geo.clone()
     const obj = new THREE.Mesh(overlayGeo, ground.overlayMaterial(packed.texture))
     obj.position.set(b.x0, b.y0, 0)
-    obj.renderOrder = 1                 // after the opaque far tiles it multiplies
+    obj.renderOrder = 1                 // after the opaque far tiles it blends over them
+    obj.receiveShadow = true
     obj.raycast = () => {}              // the ground is not pickable
     groups.nearGround.add(obj)
     b.ground = { obj, mask: packed.texture, geo: overlayGeo, mat: obj.material }
