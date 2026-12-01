@@ -85,7 +85,11 @@ def start_run(cache_dir):
 # The plans' output format: their key in the revisit cache (kept across updates) and in baked packs (bakepack.py), in
 # place of the code hash. Bump it whenever a change makes other plans (grading, its inputs' rules), or players keep the
 # old ones; tests/test_bake_formats.py fails until it is bumped (its fixture's digest is stored with the number).
-PLANS_FORMAT = 71     # 71: a parking lot's ground is fitted on the lot's own interior (its DSM bumps smoothed away,
+PLANS_FORMAT = 72     # 72: pieces of one road meeting at a node are welded at up to a 2 m step, not 1 m
+                      # (grading.WELD_MAX_STEP_M): a piece descending steeply to a bridge had its junction end pulled
+                      # down by the deck's low ground over 1 m, and the ground blended that step into a dip beside the
+                      # road (Sarapul's улица Раскольниковa at the bridge approach, 1.73 m, the user 2026-11-28);
+                      # 71: a parking lot's ground is fitted on the lot's own interior (its DSM bumps smoothed away,
                       # its slope kept), not the collar up to 48 m outside it, and every plane is clamped to the
                       # slope the collar's own levels support, so a collar that survived along one edge only no
                       # longer tilts the plane to 17 % and cuts a wedge through the roof (Sarapul's courtyard

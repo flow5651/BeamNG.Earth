@@ -90,7 +90,12 @@ CONT_TURN_DEG = 35.0        # ... and the same for one road planned in pieces, a
 CONT_JOIN_M = 0.5           # m: the heights two pieces of one road meet at, if they are to count as that one road
 WELD_ON = os.environ.get("BNE_WELD_CONTINUATIONS", "on") != "off"
 WELD_TAPER_M = 20.0         # m over which two same-road pieces meet at one height (weld_continuations)
-WELD_MAX_STEP_M = 1.0       # m: a bigger step is a real junction / bad data, not a split piece
+WELD_MAX_STEP_M = 2.0       # m: a bigger step is a real junction / bad data, not a split piece. (A piece descending
+                            # steeply to a bridge has its junction end pulled down by the deck's low ground over more
+                            # than 1 m: Sarapul's улица Раскольникова stepped 1.73 m at the bridge approach, which the
+                            # ground blended into a dip beside the road — the user's report 2026-11-28. The weld keeps
+                            # the higher, same-rank end and only raises the lower, so 2 m still leaves a real junction
+                            # of different heights alone.)
 # Roads side by side agree in height (share_corridors): a fork's branches, a slip road along its motorway or the road it
 # joins, a dual carriageway's halves, a road dipped under a deck and the ramp beside it (GitHub #1043, #1045)
 CORRIDOR_ON = os.environ.get("BNE_SHARE_CORRIDORS", "on") != "off"

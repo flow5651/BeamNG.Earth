@@ -383,10 +383,12 @@ def tile_rows(frame, tx, ty, elev, data_=None):
 _baked = {}
 
 
-def _cid(model, yaw, scale):
-    """A stable, filename-safe id for a baked (model, yaw, scale) variant."""
+def _cid(model, yaw, scale, src=""):
+    """A stable, filename-safe id for a baked (model, yaw, scale) variant. src: the model file's own
+    (size, mtime), so a changed model gets a new shape instead of the cached one (the shapes are kept
+    across sessions now)."""
     safe = re.sub(r"[^A-Za-z0-9_]", "_", str(model))[:40] or "model"
-    h = hashlib.sha1(f"{model}|{yaw:.1f}|{scale:.4f}".encode("utf-8")).hexdigest()[:8]
+    h = hashlib.sha1(f"{model}|{yaw:.1f}|{scale:.4f}|{src}".encode("utf-8")).hexdigest()[:8]
     return f"pobj_{safe}_{h}"
 
 
@@ -418,11 +420,14 @@ def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds)
 
 def _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, glb_path, model, cid, yaw, scale):
     """Bake one (model, yaw, scale) into out_dir, register its materials, and return its
-    entries ([{shape}]). The model is bedded on its own floor at z 0 (its base 0.2 m below
+    entries ([{shape}]). out_dir is the persistent threedmr_cache (tile_entries' own choice), so a
+    later session finds the shape there and skips the bake; its texture(s) go there too
+    (tex_cache_dir=cache_dir). The model is bedded on its own floor at z 0 (its base 0.2 m below
     the entry's z; support=False, so _support_z does not sink a crown into the ground)
     and centred, so every instance just supplies its own ground pos."""
     import threedmr
 
+    os.makedirs(out_dir, exist_ok=True)
     shape_name = f"threedmr_{cid}.cdae"
     if (out_dir, cid) in _baked:
         return [{"shape": n} for n in _baked[(out_dir, cid)]]
@@ -482,8 +487,10 @@ def tile_entries(frame, tx, ty, elev, out_dir, vfs_dir):
     """The tile's custom-model sights as roads.write_tile's entries ([{shape, pos}]).
 
     frame: the tile's ENU frame; elev(lat, lon) the ground; out_dir: the session folder
-    (where the .cdae is written); vfs_dir: its game path. Returns [] when there is
-    nothing here, no models folder, or the model files are missing."""
+    (its name gives the user dir and the cache root); vfs_dir: its game path. The .cdae goes
+    into the persistent threedmr_cache beside the models' textures (and the viewer's material
+    file), never swept with a session, so a later session finds the shape and skips the bake.
+    Returns [] when there is nothing here, no models folder, or the model files are missing."""
     if not (out_dir and vfs_dir):
         return []
     d = data()
@@ -500,22 +507,28 @@ def tile_entries(frame, tx, ty, elev, out_dir, vfs_dir):
     user_dir = os.path.dirname(os.path.dirname(os.path.dirname(out_dir)))
     cache_dir = os.path.dirname(out_dir)
     tex_vfs_dir = vfs_dir.rsplit("/", 1)[0] + "/threedmr_cache"
+    shapes_dir = os.path.join(cache_dir, "threedmr_cache")   # (a session sweep never touches it)
     entries = []
     for i in sel.tolist():
         model = d["sight_model"][i]
         mp = model_path(model)
         if not mp or not os.path.isfile(mp):
             continue
+        try:
+            st = os.stat(mp)
+        except OSError:
+            continue
         la, lo = float(d["sight_lat"][i]), float(d["sight_lon"][i])
         gz = float(np.asarray(elev(la, lo), np.float64))
-        cid = _cid(model, float(d["sight_yaw"][i]), float(d["sight_scale"][i]))
+        cid = _cid(model, float(d["sight_yaw"][i]), float(d["sight_scale"][i]),
+                   f"{st.st_size}:{int(st.st_mtime)}")
         try:
-            secs = _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, mp, model, cid,
+            secs = _bake_sight(shapes_dir, cache_dir, user_dir, tex_vfs_dir, mp, model, cid,
                                float(d["sight_yaw"][i]), float(d["sight_scale"][i]))
         except Exception as ex:      # (one bad model must not lose the tile's others)
             log.warning("point object %s: %s: %s", model, type(ex).__name__, ex)
             continue
         pos = [round(float(x[i]), 2), round(float(y[i]), 2), round(gz, 2)]
         for sec in secs:
-            entries.append({"shape": f"{vfs_dir}/{sec['shape']}", "pos": list(pos)})
+            entries.append({"shape": f"{tex_vfs_dir}/{sec['shape']}", "pos": list(pos)})
     return entries

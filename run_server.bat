@@ -6,6 +6,10 @@ rem Plain .cdae shapes: the browser viewer (run_viewer) decodes them itself and 
 rem default zstd-compressed bodies (the game's own format) come out as "compressed bodies are not supported" — no
 rem ground, roads or buildings. Set BNGE_CDAE_PLAIN=0 to trade that for the game's smaller shape memory instead.
 if not defined BNGE_CDAE_PLAIN set "BNGE_CDAE_PLAIN=1"
+rem Map data from the project's own server (beamng src/server) instead of Overture + OpenStreetMap. The default points
+rem at the locally running data server (node src/server/main.mjs, 127.0.0.1:8787); set BNE_MAP_SERVER to an empty
+rem string to turn it off and fall back to Overture + OSM. BNE_YANDEX_ROADS is the old name.
+if not defined BNE_MAP_SERVER set "BNE_MAP_SERVER=http://127.0.0.1:8787"
 if exist ".venv\Scripts\python.exe" goto run
 echo The server is not installed yet. Running the installer first...
 where py >nul 2>nul

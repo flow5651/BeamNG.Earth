@@ -160,3 +160,31 @@ class WeldContinuationsTest(unittest.TestCase):
         grading.weld_continuations(plans)
         self.assertAlmostEqual(float(plans[0].z[-1]), 100.2, places=6)
         self.assertAlmostEqual(float(plans[1].z[0]), 100.2, places=6)
+
+    def test_a_steep_piece_meeting_its_continuation_is_welded(self):
+        """A piece whose far end abuts a bridge is pulled down to the deck's low ground; its junction end is still the
+        same road and meets the continuation at one height (Sarapul, 2026-11-28: a 1.73 m step at the bridge approach
+        blended into a dip beside the road)."""
+        a = grading.Plan(np.array([[-20.0, 0.0], [0.0, 0.0]]), np.array([84.2, 85.1]), 8.0,
+                         abut=(True, False), road_half=3.5)          # the approach from a bridge: the lower piece
+        b = grading.Plan(np.array([[0.0, 0.0], [20.0, 0.0]]), np.array([86.9, 87.6]), 8.0, road_half=3.5)
+        ps = [("a", a), ("b", b)]
+        grading.weld_continuations(ps, [roads.Spec(6.0, "paved", False, "secondary"),
+                                        roads.Spec(6.0, "paved", False, "secondary")])
+        a, b = [p for _f, p in ps]
+        self.assertAlmostEqual(float(a.z[-1]), 86.9, places=6, msg="the lower piece rose to the junction's height")
+        self.assertAlmostEqual(float(b.z[0]), 86.9, places=6, msg="the continuing piece keeps its profile")
+
+    def test_the_ground_has_no_dip_at_a_steep_continuation(self):
+        """The user-visible symptom: the ground beside the road dipped, the two pieces blended over the joint."""
+        a = grading.Plan(np.array([[-20.0, 0.0], [0.0, 0.0]]), np.array([84.2, 85.1]), 8.0,
+                         abut=(True, False), road_half=3.5)
+        b = grading.Plan(np.array([[0.0, 0.0], [20.0, 0.0]]), np.array([86.9, 87.6]), 8.0, road_half=3.5)
+        a.rank = b.rank = 114
+        a.rid, b.rid = 1, 2
+        pack = grading.merge_plan_set([a, b])
+        x = np.arange(-15.0, 15.1, 1.0)
+        z = np.asarray(grading.grade_points(x, np.zeros_like(x), np.full_like(x, 88.0), pack, 0.0)).reshape(-1)
+        # (the 1.73 m step would blend over the joint: ~1.7 m between two samples; welded, it is a ramp)
+        self.assertLess(float(np.abs(np.diff(z)).max()), 0.5, "no step at the joint")
+        self.assertAlmostEqual(float(z[np.argmin(np.abs(x))]), 86.9, places=3, msg="one height across the joint")

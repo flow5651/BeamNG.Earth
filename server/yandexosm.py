@@ -1,0 +1,536 @@
+"""The vector map data (roads, buildings, water, land use) from the project's own map-data server, in place of
+Overture's themes and OpenStreetMap's tags (the user: "яндекс дороги ... с нашего сервера", "все данные должны
+идти с нашего сервера в osm формате Здания, земля, вода, landcover").
+
+The mod talks to our server only — it does not know which upstream source produced a road, a building, a water
+body or a patch of land. The beamng research project's src/server (routes/providers.mjs, core/convert/osm.mjs)
+serves its neutral, already-merged stream as OSM XML, one tile at a time:
+
+    GET <BNE_MAP_SERVER>/tile/<z>/<x>/<y>.osm
+
+BNE_MAP_SERVER is the server's base, e.g. http://127.0.0.1:8787 (a plain base gets `/api/default`, the neutral
+stream the render itself sees; `BNE_YANDEX_ROADS` is still read as the old name). One cell's tile(s) are parsed
+into the Features of the layers (LAYERS). The server's y is the ELLIPSOIDAL Mercator (EPSG:3395,
+beamng src/core/mercator.mjs), the mod's cell y the spherical one (mapcells): server_tiles() asks the rows over
+the cell's ground, not <cell.y> (a ~15-row / 20 km shift at the game's latitudes — the wrong row would give an
+empty cell, every feature there owned by another one):
+
+    roads      highway=* carriageways, sidewalks (footway=sidewalk), stairs (steps), walkways (path/pedestrian)
+    buildings  building=* (a closed way), with height / building:levels where the server knows them
+    water      natural=water (polygons); waterway lines are left out (the layer holds areas)
+    land_use   leisure=park, natural=wood/scrub/... , landuse=*, place=square, amenity=parking (areas)
+
+A way's `highway` is the road's functional class, a sidewalk is `highway=footway` + `footway=sidewalk`, stairs
+`highway=steps`; oneway/width/name/layer/bridge/tunnel come with it. The way id is stable per feature
+(source:sourceId), so a feature crossing a tile edge is one feature in both tiles. The polygon layers are clipped
+to the cell (mapdata._build_yandex), so every cell owns its piece of an area that spans several of them.
+
+Where our server has no feature of a layer in a cell, mapdata._build falls back to Overture + OSM for that layer
+("догружать по тайлам"): a gap in our stream (a rural cell, an upstream outage) never leaves the world empty.
+Off everywhere unless BNE_MAP_SERVER (or the legacy BNE_YANDEX_ROADS) names the server; elsewhere Overture + OSM
+remain the source. The land cover raster (worldcover) stays as it is: it is a raster, not something an OSM tile
+carries."""
+
+import json
+import math
+import os
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
+
+import numpy as np
+
+import mapgeom as mg
+
+
+def _base_from_env():
+    """The server's base from BNE_MAP_SERVER (legacy: BNE_YANDEX_ROADS). A bare base gets the neutral stream
+    `/api/default`, so the mod never picks a provider; an explicit `/api/<name>` is kept as given."""
+    raw = (os.environ.get("BNE_MAP_SERVER") or os.environ.get("BNE_YANDEX_ROADS") or "").strip().rstrip("/")
+    if raw and "/api/" not in raw:
+        raw += "/api/default"
+    return raw
+
+
+BASE = _base_from_env()
+ON = bool(BASE)
+RELEASE = "yandex-6"        # bump when the mapping below or the server's output changes (the cache folder is per release;
+                            # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
+                            # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
+                            # 6: unique way ids (a building's contour line no longer replaces its polygon, which
+                            #    left half the houses missing in the viewer))
+# The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
+LAYERS = ("roads", "buildings", "water", "land_use")
+
+PROVENANCE = {
+    "id": "yandex:map-data",
+    "name": "The project's own map-data server (roads, buildings, water, land use)",
+    "release": RELEASE,
+    "attribution": "© Yandex",
+    "licence": "Yandex Maps terms of use",
+    "url": BASE or "https://yandex.ru/maps",
+}
+
+
+def provenance(features):
+    """The provenance record of one layer's Features (overture.sources_provenance's shape). The `datasets` key is
+    what mapdata._cell_collect merges on when several layers share the id — and the four layers here DO share it
+    (`yandex:map-data`), so a missing datasets would raise there and take the whole cell down (that is exactly how
+    the map stopped loading when the bridge first ran for real)."""
+    rec = dict(PROVENANCE)
+    rec["datasets"] = [{"dataset": "yandex", "license": PROVENANCE["licence"], "features": int(features)}]
+    return rec
+
+# OSM highway values a road model's ways carry (research: core/convert/osm.mjs). earthd builds the drive classes
+# (roads.STYLE's motorway ... service) and, from this source only, the walkways (footway, path, steps, pedestrian:
+# roads.STYLE's footway/path/steps/pedestrian, _spec_inputs keeps them to src_dataset "yandex"). The rest (cycleway,
+# bridleway, ...) it passes through as their class, left out downstream as Overture's.
+HIGHWAYS = frozenset((
+    "motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential",
+    "living_street", "service", "track", "pedestrian", "footway", "path", "steps", "cycleway",
+    "bridleway", "busway", "raceway",
+))
+
+# natural=* land values the land_use layer keeps as areas (the server maps the 2GIS areas' areaType to them).
+LAND_NATURAL = frozenset(("wood", "scrub", "heath", "grassland", "sand", "rock", "shingle", "beach", "wetland",
+                          "bare_ground", "fell", "moor", "glacier"))
+
+
+def _num(v):
+    """A leading number of a tag value ("7 m" / "23'" -> 7 / 23), or None."""
+    if v is None:
+        return None
+    m = re.match(r"^-?\d+(?:\.\d+)?", str(v).strip())
+    return float(m.group()) if m else None
+
+
+def parse(body):
+    """(nodes {id: (lon, lat)}, ways [{"id", "tags", "refs"}]) of an OSM XML body, ways in id order (mapgeom wants
+    sorted ids; the server's ids are stable and negative)."""
+    root = ET.fromstring(body)
+    nodes = {}
+    ways = []
+    for el in root:
+        if el.tag == "node":
+            nodes[int(el.get("id"))] = (float(el.get("lon")), float(el.get("lat")))
+        elif el.tag == "way":
+            tags = {t.get("k"): t.get("v") for t in el.findall("tag")}
+            refs = [int(nd.get("ref")) for nd in el.findall("nd")]
+            ways.append({"id": int(el.get("id")), "tags": tags, "refs": refs})
+    ways.sort(key=lambda w: w["id"])
+    return nodes, ways
+
+
+def road_class(tags):
+    """(class, subclass) of a way's tags, or (None, None) when it is no road for the roads layer: `*_link` -> the
+    base class with subclass "link"; `service=parking_aisle` / a sidewalk keep their subclass; a walkway
+    (footway, steps, path, pedestrian) is its own class, built from this source only (roads.WALK_CLASSES)."""
+    hw = str(tags.get("highway") or "").strip().lower()
+    sub = None
+    if hw.endswith("_link"):
+        hw, sub = hw[:-5], "link"
+    if hw not in HIGHWAYS:
+        return None, None
+    if hw == "service" and tags.get("service"):
+        sub = str(tags["service"])
+    if hw == "footway" and str(tags.get("footway") or "").strip().lower() == "sidewalk":
+        sub = "sidewalk"
+    return hw, sub
+
+
+def _flag(tags):
+    if str(tags.get("bridge") or "") == "yes":
+        return "is_bridge"
+    if str(tags.get("tunnel") or "") == "yes":
+        return "is_tunnel"
+    return None
+
+
+def _fid(way_id):
+    """The feature id of a way: the way id itself (stable per feature, source:sourceId on the server side), prefixed
+    so it cannot collide with Overture's GERS ids."""
+    return f"yandex:{way_id}"
+
+
+def features(key, nodes, ways):
+    """The roads Features of one OSM tile: one line per road way, with the class/subclass/name/oneway/width/level the
+    roads layer's spec kernels read (roads._spec_inputs) plus the OSM tags (osm_highway, osm_oneway, osm_sidewalk,
+    osm_surface, osm_lanes). `own`/`clipped` are left to MapData (the cell that owns the feature's centre builds it).
+    The features are sorted by id (mapgeom.Features.index reads them by bisection)."""
+    rows = []
+    for w in ways:
+        cls, sub = road_class(w["tags"])
+        if cls is None:
+            continue
+        if any(r not in nodes for r in w["refs"]):
+            continue                # (a lost node: skip the way, rather than bridge the gap into a stray segment)
+        coords = [nodes[r] for r in w["refs"]]
+        if len(coords) < 2:
+            continue
+        rows.append((w, cls, sub, np.array(coords, np.float64)))
+    rows.sort(key=lambda r: _fid(r[0]["id"]))
+    n = len(rows)
+    ids = mg.text_column([_fid(r[0]["id"]) for r in rows])
+    kind = np.full(n, mg.LINE, np.uint8)
+    part_off = np.arange(n + 1, dtype=np.int64)
+    ring_off = np.arange(n + 1, dtype=np.int64)
+    counts = np.array([len(r[3]) for r in rows], np.int64)
+    coord_off = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    lonlat = np.vstack([r[3] for r in rows]) if n else np.zeros((0, 2), np.float64)
+    centre = lambda axis: [float((r[3][:, axis].min() + r[3][:, axis].max()) / 2.0) for r in rows]
+    attrs = {
+        "class": mg.text_column([r[1] for r in rows]),
+        "subtype": mg.text_column(["road"] * n),
+        "name": mg.text_column([r[0]["tags"].get("name") for r in rows]),
+        "src_dataset": mg.text_column(["yandex"] * n),
+        "src_record": mg.text_column([str(r[0]["id"]) for r in rows]),
+        "osm_highway": mg.text_column([r[0]["tags"].get("highway") for r in rows]),
+        "osm_oneway": mg.text_column([r[0]["tags"].get("oneway") for r in rows]),
+        "osm_sidewalk": mg.text_column([r[0]["tags"].get("sidewalk") for r in rows]),
+        "osm_surface": mg.text_column([r[0]["tags"].get("surface") for r in rows]),
+        "osm_lanes": mg.float_column([_num(r[0]["tags"].get("lanes")) for r in rows]),
+        "cx": mg.float_column(centre(0)),
+        "cy": mg.float_column(centre(1)),
+    }
+    flags, level, oneway, width, subclass = [], [], [], [], []
+    for i, (w, _cls, sub, _xy) in enumerate(rows):
+        t = w["tags"]
+        if (f := _flag(t)) is not None:
+            flags.append((i, f, None))
+        if (lv := _num(t.get("layer"))) and lv != 0.0:
+            level.append((i, float(lv), None))
+        ow = str(t.get("oneway") or "").strip().lower()
+        if ow in ("yes", "1", "true"):
+            oneway.append((i, 1.0, None))
+        elif ow == "-1":
+            oneway.append((i, -1.0, None))
+        if (wd := _num(t.get("width"))) is not None:
+            width.append((i, float(wd), None))
+        if sub:
+            subclass.append((i, sub, None))
+    rules = {}
+    for name, rows_, vkind in (("flags", flags, "text"), ("level", level, "float"), ("oneway", oneway, "float"),
+                               ("width", width, "float"), ("subclass", subclass, "text")):
+        if rows_:
+            rules[name] = mg.rule_table(rows_, vkind)
+    return mg.Features("roads", ids, kind, part_off, ring_off, coord_off, lonlat, None, None, None, attrs, rules)
+
+
+# --- the polygon layers (buildings, water, land use) -----------------------------------------------
+# The columns each layer's Features carry, the same as Overture's rows (overture.LAYERS): everything downstream
+# (buildings.py, surface.py, areaprops.py) reads them unchanged. Missing tags -> None ("" / NaN).
+_COLUMNS = {
+    "buildings": {
+        "text": ("subtype", "class", "name", "src_dataset", "src_record", "roof_shape", "roof_orientation",
+                 "roof_material", "roof_color", "facade_material", "facade_color", "height_src"),
+        "float": ("height", "min_height", "num_floors", "num_floors_underground", "min_floor", "level",
+                  "roof_height", "roof_direction"),
+        "bool": ("is_underground", "has_parts"),
+    },
+    "water": {
+        "text": ("subtype", "class", "name", "src_dataset", "src_record", "tags"),
+        "float": ("level",),
+        "bool": ("is_salt", "is_intermittent"),
+    },
+    "land_use": {
+        "text": ("subtype", "class", "name", "src_dataset", "src_record", "surface", "tags"),
+        "float": ("level", "elevation"),
+        "bool": (),
+    },
+}
+
+
+def _ring(nodes, refs):
+    """The closed ring of a way's refs (lon, lat), or None when it is not a polygon (a missing node, fewer than
+    three distinct vertices). The server's areas come closed (first vertex repeated); a way read as open is closed
+    here, so a clipped piece still comes out a polygon."""
+    if any(r not in nodes for r in refs):
+        return None                 # (a lost node: no ring, rather than one bridged across the gap)
+    coords = [nodes[r] for r in refs]
+    if len(coords) < 3:
+        return None
+    ring = np.array(coords, np.float64)
+    if not np.array_equal(ring[0], ring[-1]):
+        ring = np.vstack([ring, ring[0]])
+    return ring if len(ring) >= 4 else None
+
+
+def _layer_of(tags):
+    """Which layer a way belongs to, or None (a fence, an embankment, a 3D-model node's way: not this source's)."""
+    if tags.get("building"):
+        return "buildings"
+    if str(tags.get("natural") or "").lower() == "water":
+        return "water"          # (an area; a waterway=* line is not: the layer holds water bodies)
+    if tags.get("highway"):
+        return "roads"
+    if (tags.get("landuse") or tags.get("leisure") or tags.get("natural") or tags.get("surface")
+            or str(tags.get("place") or "") == "square" or str(tags.get("amenity") or "") == "parking"):
+        return "land_use"
+    return None
+
+
+def _land_class(tags):
+    """(class, subtype) of a land_use way's tags: Overture's land_use classes where OSM has an equivalent
+    (surface.py reads the grass set and the "pedestrian" subtype; areaprops.py reads construction/parking)."""
+    lu = str(tags.get("landuse") or "").strip().lower()
+    if lu:
+        return (lu, "pedestrian") if lu in ("pedestrian", "plaza") else (lu, "land_use")
+    le = str(tags.get("leisure") or "").strip().lower()
+    if le:
+        return le, "land_use"
+    nat = str(tags.get("natural") or "").strip().lower()
+    if nat == "wood":
+        return "forest", "land_use"
+    if nat:
+        return nat, "land_use"
+    if str(tags.get("amenity") or "").strip().lower() == "parking":
+        return "parking", "parking"
+    if str(tags.get("place") or "").strip().lower() == "square":
+        return "pedestrian", "pedestrian"
+    return "pedestrian", "pedestrian"       # (a paved area with only surface=*: a square / pedestrian zone)
+
+
+def _tags_json(tags):
+    """The way's tags (minus the server's own source:* bookkeeping) as the layer's `tags` column: areaprops.py
+    parses it for the construction / parking places."""
+    keep = {k: v for k, v in tags.items() if not k.startswith("source")}
+    return json.dumps(keep, sort_keys=True, ensure_ascii=False)
+
+
+def _polygon_features(layer, key, rows, clip):
+    """Features of a polygon layer from (fid, ring, attrs) rows, clipped to the cell when clip. The features are
+    sorted by id; `clipped` marks the pieces cut to the cell (mapdata._build_yandex owns them where they lie)."""
+    cols = _COLUMNS[layer]
+    out = []
+    for fid, ring, a in rows:
+        cx = float((ring[:, 0].min() + ring[:, 0].max()) / 2.0)
+        cy = float((ring[:, 1].min() + ring[:, 1].max()) / 2.0)
+        parts, changed = [[ring]], False
+        if clip:
+            parts, changed = mg.clip_polygon_parts(parts, key.bounds())
+            if not parts:
+                continue
+        out.append((fid, (mg.POLYGON, parts), a, cx, cy, changed))
+    out.sort(key=lambda r: r[0])
+    if not out:
+        return mg.empty(layer)
+    f = mg.build(layer, mg.text_column([r[0] for r in out]), [r[1] for r in out])
+    f.attrs["cx"] = mg.float_column([r[3] for r in out])
+    f.attrs["cy"] = mg.float_column([r[4] for r in out])
+    for c in cols["text"]:
+        f.attrs[c] = mg.text_column([r[2].get(c) for r in out])
+    for c in cols["float"]:
+        f.attrs[c] = mg.float_column([r[2].get(c) for r in out])
+    for c in cols["bool"]:
+        f.attrs[c] = mg.bool_column([r[2].get(c) for r in out])
+    f.clipped = np.array([r[5] for r in out], bool)
+    return f
+
+
+def _area_ways(nodes, ways, layer):
+    """(way, tags, ring) of every closed way of the layer."""
+    for w in ways:
+        t = w["tags"]
+        if _layer_of(t) != layer:
+            continue
+        ring = _ring(nodes, w["refs"])
+        if ring is not None:
+            yield w, t, ring
+
+
+def building_features(key, nodes, ways):
+    """The buildings layer's Features of one OSM tile: one polygon per building way, with the class/height the
+    layer's kernels read (buildings.py). Clipping is left to the layer's reader (buildings are clipped like
+    Overture's: not at all; a building's bbox centre owns it)."""
+    rows = []
+    for w, t, ring in _area_ways(nodes, ways, "buildings"):
+        cls = str(t.get("building") or "").strip().lower()
+        cls = "building" if cls in ("", "yes", "1", "true", "building") else cls
+        h = _num(t.get("height"))
+        rows.append((_fid(w["id"]), ring, {
+            "subtype": "building", "class": cls, "name": t.get("name"),
+            "src_dataset": "yandex", "src_record": str(w["id"]),
+            "height": h, "min_height": _num(t.get("min_height")),
+            "num_floors": _num(t.get("building:levels")),
+            "num_floors_underground": _num(t.get("building:levels:underground")),
+            "min_floor": _num(t.get("building:min_level")), "level": _num(t.get("layer")),
+            "is_underground": str(t.get("location") or "").strip().lower() == "underground", "has_parts": False,
+            "roof_shape": t.get("roof:shape"), "roof_height": _num(t.get("roof:height")),
+            "roof_direction": _num(t.get("roof:direction")), "roof_orientation": t.get("roof:orientation"),
+            "roof_material": t.get("roof:material"), "roof_color": t.get("roof:colour"),
+            "facade_material": t.get("building:material"), "facade_color": t.get("building:colour"),
+            "height_src": "yandex" if h is not None else None,
+        }))
+    return _polygon_features("buildings", key, rows, clip=False)
+
+
+def water_features(key, nodes, ways):
+    """The water layer's Features of one OSM tile (natural=water areas), clipped to the cell."""
+    rows = []
+    for w, t, ring in _area_ways(nodes, ways, "water"):
+        cls = str(t.get("water") or "water").strip().lower() or "water"
+        rows.append((_fid(w["id"]), ring, {
+            "subtype": "water", "class": cls, "name": t.get("name"),
+            "src_dataset": "yandex", "src_record": str(w["id"]), "level": _num(t.get("layer")),
+            "is_salt": str(t.get("salt") or "").strip().lower() == "yes",
+            "is_intermittent": str(t.get("intermittent") or "").strip().lower() in ("yes", "1", "true"),
+            "tags": _tags_json(t),
+        }))
+    return _polygon_features("water", key, rows, clip=True)
+
+
+def land_features(key, nodes, ways):
+    """The land_use layer's Features of one OSM tile (park / natural / landuse / square / parking areas), clipped
+    to the cell."""
+    rows = []
+    for w, t, ring in _area_ways(nodes, ways, "land_use"):
+        cls, sub = _land_class(t)
+        rows.append((_fid(w["id"]), ring, {
+            "subtype": sub, "class": cls, "name": t.get("name"),
+            "src_dataset": "yandex", "src_record": str(w["id"]), "surface": t.get("surface"),
+            "level": _num(t.get("layer")), "elevation": _num(t.get("ele")), "tags": _tags_json(t),
+        }))
+    return _polygon_features("land_use", key, rows, clip=True)
+
+
+_BUILDERS = {"roads": features, "buildings": building_features, "water": water_features, "land_use": land_features}
+
+
+# The grid: our server's tiles are the Yandex ones, an ELLIPSOIDAL Mercator (EPSG:3395, src/core/mercator.mjs), while
+# the cells of this mod are the spherical Web Mercator of mapcells. X is the same formula in both; Y is not — at the
+# latitudes of the game the server's row is ~15 rows (z14; ~0.2° / 20 km) off a spherical one, so asking tile
+# <cell.y> would return a place far to the south (and every feature there is owned by another cell: an empty map).
+# server_tiles() maps a mod cell to the server's rows over the same ground.
+_ELL_E = 0.08181919084262149        # (WGS84 eccentricity)
+
+
+def _ell_y(lat, z):
+    """A latitude -> the server's fractional ellipsoidal tile Y (north = 0), as mercator.latToTileY."""
+    phi = math.radians(lat)
+    s = math.sin(phi)
+    y = (1.0 - math.log(math.tan(math.pi / 4.0 + phi / 2.0)
+                        * ((1.0 - _ELL_E * s) / (1.0 + _ELL_E * s)) ** (_ELL_E / 2.0)) / math.pi) / 2.0
+    return y * (1 << z)
+
+
+def server_tiles(key):
+    """The server's tiles (z, x, y) covering the mod cell key (mapcells.CellKey): the same zoom and x column (the
+    lon scheme matches), the server's ellipsoidal rows over the cell's latitude band — one row, two when the band
+    straddles a boundary. Every feature of the cell is in one of them (the server returns a feature crossing a tile
+    edge whole)."""
+    _, lat0, _, lat1 = key.bounds()
+    z = key.z
+    y_north = int(math.floor(_ell_y(lat1, z)))
+    y_south = int(math.floor(_ell_y(lat0, z)))
+    return [(z, key.x, y) for y in range(y_north, y_south + 1)]
+
+
+class Reader:
+    """The server's tiles: one small OSM XML read a cell on demand, kept on disk per server tile and release, and
+    parsed once in memory for every layer of that cell (roads, buildings, water, land use share the same tiles)."""
+
+    DIR = "yandexosm"
+    DOWN_S = 30.0            # (a failed request: no other cell asks the server again for this long)
+
+    def __init__(self, raw_dir, fetcher, base=BASE):
+        self.raw_dir, self.fetcher, self.base = raw_dir, fetcher, base.rstrip("/")
+        self._tile_memo = {}
+        self._cell_memo = {}
+        self._memo_lock = threading.Lock()
+        self._down_until = 0.0
+
+    def url(self, tile):
+        z, x, y = tile
+        return f"{self.base}/tile/{z}/{x}/{y}.osm"
+
+    def path(self, tile):
+        z, x, y = tile
+        return os.path.join(self.raw_dir, self.DIR, f"v{RELEASE}", str(z), str(x), f"{y}.osm")
+
+    def body(self, tile, kind="demand"):
+        """A server tile's OSM XML: from disk, else one request. A tile with no features answers an empty <osm>,
+        kept too (not asked again)."""
+        p = self.path(tile)
+        try:
+            with open(p, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            pass
+        if self.fetcher is None:
+            raise RuntimeError("yandexosm: no fetcher")
+        if time.monotonic() < self._down_until:
+            raise RuntimeError("yandexosm: the server is down (cooling down after a failed request)")
+        try:
+            body = self.fetcher.get(self.url(tile), kind=kind).body
+        except Exception:
+            self._down_until = time.monotonic() + self.DOWN_S
+            raise
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, p)
+        return body
+
+    def _parsed_tile(self, tile, kind):
+        """(nodes, ways) of one server tile, parsed once and kept in memory (the tile serves every layer, and the
+        neighbouring cells that share it). A bounded memo: a long drive does not hold every tile it passed."""
+        with self._memo_lock:
+            got = self._tile_memo.get(tile)
+        if got is not None:
+            return got
+        got = parse(self.body(tile, kind))
+        with self._memo_lock:
+            if len(self._tile_memo) >= 128:
+                self._tile_memo.clear()
+            self._tile_memo[tile] = got
+        return got
+
+    def _parsed(self, key, kind):
+        """(nodes, ways) of the mod cell key: the server's tiles over it, their nodes merged and their ways kept once
+        by id (a feature crossing a tile edge is in both tiles)."""
+        with self._memo_lock:
+            got = self._cell_memo.get(key)
+        if got is not None:
+            return got
+        nodes, ways = {}, {}
+        for tile in server_tiles(key):
+            n, ws = self._parsed_tile(tile, kind)
+            nodes.update(n)
+            for w in ws:
+                ways[w["id"]] = w
+        got = (nodes, sorted(ways.values(), key=lambda w: w["id"]))
+        with self._memo_lock:
+            if len(self._cell_memo) >= 128:
+                self._cell_memo.clear()
+            self._cell_memo[key] = got
+        return got
+
+    def query(self, key, layer="roads", kind="demand"):
+        """The cell's Features of one layer (mapdata._build_yandex)."""
+        builder = _BUILDERS.get(layer)
+        if builder is None:
+            raise ValueError(f"yandexosm: no layer {layer!r}")
+        nodes, ways = self._parsed(key, kind)
+        return builder(key, nodes, ways)
+
+
+def register_policy(fetcher=None):
+    """A permissive policy for the configured server host (a host of our own, not a third party's): the map's cells
+    ask it a tile each, ahead of the player. Registered once, lazily (netfetch's POLICIES is module state); a fetcher
+    made before this call keeps a snapshot of POLICIES, so pass it here to give it the policy too (else its prefetch
+    requests answer PolicyDenied, the reader cools down for DOWN_S and the cells fall back to Overture + OSM)."""
+    import netfetch
+    host = urlsplit(BASE).hostname if BASE else ""
+    if not host:
+        return
+    pol = netfetch.POLICIES.get(host)
+    if pol is None:
+        pol = netfetch.HostPolicy(
+            rate=50.0, burst=200.0, max_conc=8, daily_budget=None, allow_prefetch=True, offline_ok=True,
+            miss_ttl=None, timeout=120.0, **netfetch.TILE_HOST)
+        netfetch.POLICIES[host] = pol
+    if fetcher is not None:
+        fetcher.policies[host] = pol

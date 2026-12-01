@@ -93,7 +93,7 @@ STYLE = {
     # not in the AI's graph (navgraph.DRIVE). Warren Street's filtered block in London was bare ground between the
     # houses (the user's report 2026-11-12)
     "cycleway": (5.0, True),
-    # Walkways our map-data server serves (yandexroads.py, BNE_MAP_SERVER): sidewalks (footway), park paths (path),
+    # Walkways our map-data server serves (yandexosm.py, BNE_MAP_SERVER): sidewalks (footway), park paths (path),
     # stairs (steps) and pedestrian streets. Drawn as narrow ways of their own, not folded into a carriageway;
     # navgraph.DRIVE does not list them (the AI never drives them) and grading knows them (WALK_SPAN_CLASSES). A
     # path is a park track's surface, the rest are paved. _spec_inputs leaves these classes to rows from that source
@@ -101,7 +101,7 @@ STYLE = {
     "footway": (1.8, True), "pedestrian": (3.0, True), "steps": (1.6, True), "path": (1.5, False),
 }
 # Walkways (STYLE's footway / path / steps / pedestrian): built only from our map-data server served as OSM
-# (yandexroads.py, whose rows carry src_dataset "yandex"), see _spec_inputs. Overture's transport segments with these
+# (yandexosm.py, whose rows carry src_dataset "yandex"), see _spec_inputs. Overture's transport segments with these
 # classes stay left out, as they were before.
 WALK_CLASSES = {"footway", "path", "steps", "pedestrian"}
 PAVED = {"paved", "asphalt", "concrete", "metal", "wood", "tar", "bitumen"}
@@ -3614,7 +3614,7 @@ def _spec_inputs(feats):
     sub = a.get("subtype")
     road = np.ones(n, bool) if sub is None else np.fromiter((str(v) == "road" for v in sub.tolist()), bool, n)
     elig = road & (cls >= 0) & ~np.asarray(unbuilt_mask(feats), bool)
-    # Walkways build only from our map-data server (yandexroads.py tags its rows src_dataset "yandex"): another
+    # Walkways build only from our map-data server (yandexosm.py tags its rows src_dataset "yandex"): another
     # source's footway / path / steps / pedestrian (Overture's transport segments) stays left out, as it was before.
     walk = np.fromiter((c in WALK_CLASSES for c in cls_s), bool, n)
     if walk.any():
@@ -11585,7 +11585,7 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                       pts, lon) for fid, sp, pts, lon in roads]
     mapped_walks = []
     european_walks = walks is not None and europewalks.enabled()
-    # Our map-data server's walkways (yandexroads.py, BNE_MAP_SERVER) carry their own surface: map them as the
+    # Our map-data server's walkways (yandexosm.py, BNE_MAP_SERVER) carry their own surface: map them as the
     # sidewalk profile with that surface even when the European street-edge profiles are off. Only the surface-aware
     # mapped walks are widened this way; the profile, palette and street widths stay behind BNE_EU_ROAD_DETAILS.
     ours = any(f is not None and "yandex" in set(map(str, f.attrs.get("src_dataset", ())))

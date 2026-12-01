@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -202,14 +203,20 @@ class PointObjectsTest(unittest.TestCase):
         entries = pointobjects.tile_entries(frame, 0, 0, elev, out, vfs)
         self.assertEqual(len(entries), 1)
         e = entries[0]
-        self.assertTrue(e["shape"].startswith(vfs + "/threedmr_pobj_fountain2_a_"))
+        cache_vfs = "/temp/beamngEarth/threedmr_cache"
+        self.assertTrue(e["shape"].startswith(cache_vfs + "/threedmr_pobj_fountain2_a_"))
         self.assertTrue(e["shape"].endswith(".cdae"))
         self.assertAlmostEqual(e["pos"][2], FLAT_M, delta=0.5)
-        self.assertTrue(os.path.exists(os.path.join(out, os.path.basename(e["shape"]))))
+        shapes_dir = os.path.join(user, "temp", "beamngEarth", "threedmr_cache")
+        self.assertTrue(os.path.exists(os.path.join(shapes_dir, os.path.basename(e["shape"]))))
         # the texture-less material is registered for the viewer too (and the model is cached in-process)
-        mats = os.path.join(user, "temp", "beamngEarth", "threedmr_cache", "three_dmr.materials.json")
+        mats = os.path.join(shapes_dir, "three_dmr.materials.json")
         self.assertTrue(os.path.exists(mats))
         self.assertEqual(pointobjects.tile_entries(frame, 0, 0, elev, out, vfs), entries)
+        # a later session (a new in-process memo) reuses the shape instead of baking it again
+        pointobjects._baked.clear()
+        with mock.patch("threedmr.write_model", side_effect=AssertionError("re-baked")):
+            self.assertEqual(pointobjects.tile_entries(frame, 0, 0, elev, out, vfs), entries)
 
     def test_sight_without_its_model_file_is_skipped(self):
         frame = geodesy.EnuFrame(LAT, LON)

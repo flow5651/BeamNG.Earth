@@ -131,6 +131,9 @@ LANE_CONTEXT_CELLS = 16       # neighbour cells' raw road layers kept for slip-r
 VECTOR_LAYERS = ("roads", "connectors", "buildings", "water", "land_use", "infrastructure", "building_parts", "places",
                  "road_routes", "town_areas", "town_points", "hoods")
 RASTER_LAYERS = ("landcover", "canopy")
+# The vector layers our map-data server can serve (yandexosm.LAYERS): where it has a feature, its OSM tile wins;
+# where the tile has none of the layer, the Overture/OSM path supplements it. A layer not here is never rerouted.
+_YANDEX_LAYERS = ("roads", "buildings", "water", "land_use")
 OPTIONAL_LAYERS = ("building_parts", "places", "road_routes", "town_areas", "town_points",
                    "hoods")   # built only when asked for by name (buildings.py,
                                                                     # gasstations.py, dirsigns.py, townentry.py)
@@ -175,10 +178,9 @@ THEME_OF = {name: spec["theme"] for name, spec in overture.LAYERS.items()}
 
 def _source(layer, release):
     if layer in VECTOR_LAYERS:
-        if layer == "roads":
-            import yandexroads
-            if yandexroads.ON:
-                return "yandex", yandexroads.RELEASE
+        import yandexosm
+        if yandexosm.ON and layer in yandexosm.LAYERS:
+            return "yandex", yandexosm.RELEASE
         return "overture", release
     if layer == "landcover":
         return "worldcover", maprasters.WORLDCOVER_RELEASE
@@ -369,12 +371,12 @@ class MapData:
         # our prebaked input tiles (bnwt.py, BNGE_BNWT_URL) for the layers they hold: the cell its source gives, bit for
         # bit (same file, same keys), one range read for a block of cells
         self.bnwt = bnwt.Reader(self.raw_dir, self.fetcher, release) if bnwt.enabled() else None
-        # our map-data server served as OSM tiles (yandexroads.py, BNE_MAP_SERVER): the roads layer's source
-        # in place of Overture + OSM; off (None) elsewhere
-        import yandexroads
-        if yandexroads.ON:
-            yandexroads.register_policy()
-        self.yandexroads = yandexroads.Reader(self.raw_dir, self.fetcher) if yandexroads.ON else None
+        # our map-data server served as OSM tiles (yandexosm.py, BNE_MAP_SERVER): the roads, buildings, water and
+        # land use layers' source in place of Overture + OSM, layer by layer; off (None) elsewhere
+        import yandexosm
+        if yandexosm.ON:
+            yandexosm.register_policy(self.fetcher)
+        self.yandexosm = yandexosm.Reader(self.raw_dir, self.fetcher) if yandexosm.ON else None
         import picnicsource            # (OSM picnic tables: Overture's picnic_table class is unpopulated)
         self.picnic_osm = picnicsource.Source(self.overture, self.fetcher)
         import billboardsource         # (OSM billboards: Overture does not keep advertising=billboard)
@@ -647,6 +649,9 @@ class MapData:
             # (the cells from Overture's tiles: their own key, so plans, cell facts and tiles built from them never mix
             # with the parquet cells'; BNGE_MAP_SOURCE=parquet keeps the keys as before)
             v["mapsrc"] = pmtiles.source_key()
+        import yandexosm
+        if yandexosm.ON:                        # (our map-data server's release: its cells' content changes with it)
+            v["mapserver"] = yandexosm.RELEASE
         if roadsmooth.ON:                       # (a key only while on: what is built without it keeps its cache keys)
             v["roadsmooth"] = roadsmooth.VERSION
         import lanesections
@@ -840,8 +845,11 @@ class MapData:
 
     def _build(self, key, layer, kind):
         """(content arrays, provenance record or None) of one layer, from the sources."""
-        if layer == "roads" and getattr(self, "yandexroads", None) is not None:
-            return self._build_yandex_roads(key, kind)
+        if layer in _YANDEX_LAYERS and getattr(self, "yandexosm", None) is not None:
+            got = self._build_yandex(key, layer, kind)
+            if got is not None:
+                return got
+            # our server has no feature of this layer in this cell: Overture + OSM supplement it ("догружать по тайлам")
         if layer in VECTOR_LAYERS:
             # the roads' OpenStreetMap tags are read alongside Overture's (each half a fresh cell's wait)
             osm = self._osm_pool().submit(self._osm_cell, key, kind) if layer == "roads" else None
@@ -902,15 +910,27 @@ class MapData:
         arrays["provenance"] = np.array(json.dumps(prov, sort_keys=True))
         return arrays
 
-    def _build_yandex_roads(self, key, kind):
-        """The roads layer from our map-data server (yandexroads.py, BNE_MAP_SERVER): the cell's OSM tile as
-        the roads Features. No Overture and no OSM tags: the tile already carries class/oneway/width/sidewalk."""
-        import yandexroads
-        feats = self.yandexroads.query(key, kind)
+    def _build_yandex(self, key, layer, kind):
+        """The layer from our map-data server (yandexosm.py, BNE_MAP_SERVER): the cell's OSM tile as the layer's
+        Features. No Overture and no OSM tags: the tile already carries the class/height/oneway/width the layer's
+        kernels read. None when the cell's tile has no feature of this layer (the Overture/OSM path supplements it)."""
+        import yandexosm
+        try:
+            feats = self.yandexosm.query(key, layer, kind)
+        except Exception as e:      # (our server down / unreachable: the Overture + OSM path keeps the world loading)
+            log.warning("mapdata %s %s: our map-data server failed (%s: %s): from Overture + OSM",
+                        key, layer, type(e).__name__, e)
+            return None
+        if len(feats) == 0:
+            return None
         ox, oy = mapcells.owner(feats.attrs.get("cx", np.zeros(0)), feats.attrs.get("cy", np.zeros(0)), key.z)
         feats.own = (ox == key.x) & (oy == key.y)
+        if feats.clipped is not None:
+            # a polygon cut to the cell is this cell's piece of it (water/land use): each piece is built where it
+            # lies, not only in the bbox-centre cell
+            feats.own |= feats.clipped
         arrays = _layer_arrays(feats)
-        prov = dict(yandexroads.PROVENANCE) if len(feats) else None
+        prov = yandexosm.provenance(len(feats))
         arrays["provenance"] = np.array(json.dumps(prov, sort_keys=True))
         return arrays
 
@@ -1403,7 +1423,9 @@ class MapData:
             if prov:
                 pid = prov["id"]
                 if pid in provs:            # roads + connectors: one transportation record
-                    merged = {(d["dataset"], d["license"]): d["features"] for d in provs[pid]["datasets"]}
+                    # (a source whose record misses its datasets must not take the whole cell down: merge what it has)
+                    merged = {(d["dataset"], d["license"]): d["features"]
+                              for d in provs[pid].get("datasets") or ()}
                     for d in prov.get("datasets", ()):
                         k = (d["dataset"], d["license"])
                         merged[k] = merged.get(k, 0) + d["features"]
