@@ -1,340 +1,496 @@
-// The research overlay: the beamng project's own model at one place — HD road centrelines, road signs
-// detected in panoramas (plates from the project's SVGs) and poles/lamps from panoramas. Local dev data
-// only (/research/bundle.json, git-excluded), drawn in the current anchor's world like osm.js does.
-// Toggles: the panel's Research group; the data is not part of the game and never sent to earthd.
+// The research overlay: our own world from the Python scene backend (twin/scene, scene.cell/1.0)
+// at the data server: HD roads (2GIS + Yandex, intersections, measured widths, parking), road
+// signs and traffic lights, trees by our tree areas, street props, plus our built GLB houses.
+// The viewer generates nothing: it decodes the finished scene.bin buffers and GLB models from
+// the research server (http://127.0.0.1:8787 by default, ?research= or window.BNGE_RESEARCH_SERVER)
+// and drapes them onto earthd's ground in the current anchor's world.
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { accessor, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer } from './research-scene.js'
 
-const URL = '/research/bundle.json'
-const ROAD_LIFT = 0.18
-const MAX_RANGE_M = 40000          // the bundle is a small place: elsewhere there is nothing to draw
-const ROAD_COLORS = {
-  1: 0xe0457b, 2: 0xf08a3c, 3: 0xf2c94c, 4: 0xa6d94f, 5: 0x54c784, 6: 0xb9c2cc, 7: 0xd8dde3, 8: 0xc2cad2,
+const DEFAULT_SERVER = 'http://127.0.0.1:8787'
+const CELL_Z = 16            // z16 cells already carry signs (sidecar from z>=16), HD roads, trees and props
+const RING = 1               // 3x3 cells around the camera's ground point
+const MAX_CONCURRENT = 4     // cell requests in flight at once (the Python service pool is shared)
+const MAX_RANGE_M = 40000    // our data server covers one city; elsewhere there is nothing to draw
+const BUILT_RANGE_M = 1500   // our built GLB houses shown around the camera
+const BUILT_LOAD_CONCURRENCY = 2  // nearest first; big GLBs (churches/malls) must not block the street
+const CELL_RETRY_MS = 2000
+
+// Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
+const LIFT = {
+  hd_roads: 0.18,
+  roads: 0.18,               // fallback when a cell has no hd_roads mesh
+  ground: 0.07,
+  signs: 0.04,
+  fences: 0.06,
+  power: 0.06,
+  stairs: 0.06,
+  props: 0.06,
 }
-const roadColor = c => ROAD_COLORS[c] ?? 0xb0b8c0
 
-const textureLoader = new THREE.TextureLoader()
-const textures = new Map()         // img -> THREE.Texture (shared across rebuilds)
-
-function textureOf(img) {
-  let t = textures.get(img)
-  if (!t) {
-    t = textureLoader.load(`/research/signs/${encodeURIComponent(img)}`)
-    t.colorSpace = THREE.SRGBColorSpace
-    t.anisotropy = 4
-    textures.set(img, t)
-  }
-  return t
+// scene.cell layer -> overlay group. Raw `roads`/`markings`/`buildings` are not drawn: HD roads
+// carry their own markings and widths, and earthd draws the base buildings itself.
+const LAYER_GROUP = {
+  hd_roads: 'roads',
+  ground: 'ground',
+  signs: 'signs',
+  fences: 'props',
+  power: 'props',
+  stairs: 'props',
 }
 
-// merge helpers: the overlay is one mesh per material, not one per object (thousands of them)
-function merged() {
-  const pos = [], uv = [], idx = []
-  return {
-    pos, uv, idx,
-    quad(a, b, c, d, u0 = 0, v0 = 0, u1 = 1, v1 = 1) {
-      const i = pos.length / 3
-      pos.push(...a, ...b, ...c, ...d)
-      uv.push(u0, v0, u1, v0, u1, v1, u0, v1)
-      idx.push(i, i + 1, i + 2, i, i + 2, i + 3)
-    },
-    geometry() {
-      const g = new THREE.BufferGeometry()
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
-      if (uv.length) g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
-      g.setIndex(idx)
-      g.computeVertexNormals()
-      return g
-    },
-  }
+function serverBase() {
+  try {
+    const q = new URLSearchParams(location.search).get('research')
+    if (q) return q.replace(/\/+$/, '')
+  } catch { /* no location (tests) */ }
+  const g = typeof window !== 'undefined' && window.BNGE_RESEARCH_SERVER
+  return String(g || DEFAULT_SERVER).replace(/\/+$/, '')
+}
+
+function distM(lat1, lon1, lat2, lon2) {
+  const mlat = 111320
+  const mlon = 111320 * Math.cos((lat1 * Math.PI) / 180)
+  return Math.hypot((lat2 - lat1) * mlat, (lon2 - lon1) * mlon)
 }
 
 export class Research {
   constructor(world, root) {
     this.world = world
-    this.data = null
+    this.base = serverBase()
     this.error = ''
+    this.dirty = true
     this.builtFor = null
-    this.dirty = false
+    this.centerKey = ''
+    this.cells = new Map()        // "z/x/y" -> { key, z, x, y, status, manifest, buffer, ... }
+    this.wanted = new Set()
+    this.inflight = 0
+    this.textures = new Map()     // resolved URL -> THREE.Texture (shared across cells)
+    this.modelCache = new Map()   // key -> Promise<THREE.Group>
+    this.atlas = null
+    this.atlasPromise = null
+    this.builtCatalog = null
+    this.builtFetching = false
+    this.builtRetryAt = 0
+    this.built = new Map()        // name -> { entry, proto, loading, retryAt, holder }
+
     this.group = new THREE.Group()
     this.group.name = 'research'
     this.roads = new THREE.Group()
+    this.ground = new THREE.Group()
     this.signs = new THREE.Group()
-    this.poles = new THREE.Group()
-    for (const g of [this.roads, this.signs, this.poles]) this.group.add(g)
-    this.roads.name = 'research:roads'
-    this.signs.name = 'research:signs'
-    this.poles.name = 'research:poles'
-    root.add(this.group)
-    this.load()
-  }
-
-  async load() {
-    try {
-      const r = await fetch(URL, { cache: 'no-cache' })
-      if (!r.ok) { this.error = `${r.status} ${r.statusText}`; return }
-      this.data = await r.json()
-      this.dirty = true
-      this.world.emit?.('research', this.data.counts)
-      console.info('research overlay:', this.data.counts)
-    } catch (e) {
-      this.error = String(e)
-      console.warn('research overlay: no data:', e)
+    this.props = new THREE.Group()
+    this.buildings = new THREE.Group()
+    const groups = [
+      ['roads', this.roads], ['ground', this.ground], ['signs', this.signs],
+      ['props', this.props], ['buildings', this.buildings],
+    ]
+    for (const [name, g] of groups) {
+      g.name = `research:${name}`
+      this.group.add(g)
     }
+    root.add(this.group)
   }
 
   markDirty() { this.dirty = true }
 
-  // called from the frame loop (a quarter second at a time): builds once the anchor (and its ground) is here
-  update() {
-    if (!this.data) return
-    const a = this.world.anchor
-    if (!a) return
-    if (!this.dirty && this.builtFor === a) return
-    if (!this.world.block && !this.world.farDone) return     // no heights yet: wait for the first ground
-    this.build(a)
+  url(path) {
+    if (/^https?:\/\//i.test(path)) return path
+    return this.base + (path.startsWith('/') ? path : `/${path}`)
   }
 
-  build(a) {
-    const data = this.data
-    const [cx, cy] = a.geodeticToWorld(data.center[0], data.center[1], 0)
-    if (Math.hypot(cx, cy) > MAX_RANGE_M) {                  // a place far from the bundle: nothing to draw
-      this.clear()
-      this.builtFor = a
-      this.dirty = false
+  // Called from the frame loop every 0.25 s.
+  update() {
+    const world = this.world
+    const a = world.anchor
+    if (!a) return
+    if (!world.block && !world.farDone) return       // no ground heights yet
+    const [ax, ay] = a.geodeticToWorld(a.lat, a.lon, 0)
+    if (Math.hypot(ax, ay) > MAX_RANGE_M) {
+      if (this.builtFor !== a) { this.clearAll(); this.builtFor = a }
       return
     }
-    this.clear()
-    this.buildRoads(a, data.roads)
-    this.buildJunctions(a, data.junctions || [])
-    this.buildSigns(a, data.signs)
-    this.buildPoles(a, data.poles)
-    this.builtFor = a
-    this.dirty = false
+    const lat = world.lat != null ? world.lat : a.lat
+    const lon = world.lon != null ? world.lon : a.lon
+    const c = cellOf(lat, lon, CELL_Z)
+    const key = cellKey(c.z, c.x, c.y)
+    const want = new Set()
+    for (let dy = -RING; dy <= RING; dy++) {
+      for (let dx = -RING; dx <= RING; dx++) want.add(cellKey(c.z, c.x + dx, c.y + dy))
+    }
+    const anchorChanged = this.builtFor !== a
+    const setChanged = want.size !== this.wanted.size || [...want].some((k) => !this.wanted.has(k))
+    if (anchorChanged || this.dirty || setChanged) {
+      if (anchorChanged) {
+        this.disposeCells(true)
+        this.removeBuiltHolders()
+      } else if (this.dirty) {
+        this.disposeCells(false)
+        this.removeBuiltHolders()
+      }
+      if (anchorChanged || setChanged) this.dropUnwanted(want)
+      this.wanted = want
+      this.builtFor = a
+      this.centerKey = key
+      this.dirty = false
+    }
+    this.pump()
+    this.buildReady(a)
+    this.ensureBuilt(a, lat, lon)
   }
 
-  clear() {
-    for (const g of [this.roads, this.signs, this.poles]) {
-      for (const o of [...g.children]) {
-        o.removeFromParent()
-        o.geometry?.dispose()
-        o.material?.dispose()
+  // --- scene.cell loading --------------------------------------------------------------------
+
+  pump() {
+    const now = performance.now()
+    for (const key of this.wanted) {
+      let cell = this.cells.get(key)
+      if (!cell) {
+        const [z, x, y] = key.split('/').map(Number)
+        cell = { key, z, x, y, status: 'idle', manifest: null, buffer: null, retryAt: 0 }
+        this.cells.set(key, cell)
       }
+      if (cell.status === 'error' && now >= cell.retryAt) cell.status = 'idle'
+      if (cell.status !== 'idle' || this.inflight >= MAX_CONCURRENT) continue
+      this.fetchCell(cell)
     }
   }
 
-  ground(x, y) {
-    const h = this.world.heightAt(x, y)
-    return h == null ? null : h
+  async fetchCell(cell) {
+    cell.status = 'loading'
+    this.inflight += 1
+    const base = `${this.base}/api/scene/${cell.z}/${cell.x}/${cell.y}`
+    try {
+      const [mr, br] = await Promise.all([
+        fetch(`${base}/manifest.json`, { cache: 'no-store' }),
+        fetch(`${base}/scene.bin`, { cache: 'no-store' }),
+      ])
+      if (!mr.ok) throw new Error(`manifest ${mr.status}`)
+      if (!br.ok) throw new Error(`scene.bin ${br.status}`)
+      const manifest = await mr.json()
+      const buffer = await br.arrayBuffer()
+      if (manifest?.contract !== 'scene.cell/1.0') throw new Error('not scene.cell/1.0')
+      cell.manifest = manifest
+      cell.buffer = buffer
+      cell.status = 'ready'
+      cell.retryAt = 0
+    } catch (e) {
+      cell.status = 'error'
+      cell.error = String(e?.message || e)
+      cell.retryAt = performance.now() + CELL_RETRY_MS
+      this.error = cell.error
+    } finally {
+      this.inflight -= 1
+    }
   }
 
-  // --- HD road centrelines: a ribbon per road, the model's width, altitude from the ground under
-  // it; a road above ground (max_zlev > 0) spans as a bridge deck instead (see deckOver) ---
-  buildRoads(a, roads) {
-    const world = this.world
-    const pos = [], col = [], idx = []
-    const c = new THREE.Color()
-    for (const r of roads) {
-      const p = r.pts.map(([lon, lat]) => {
-        const [x, y] = a.geodeticToWorld(lat, lon, 0)
-        const z = world.heightAt(x, y)
-        return z == null ? null : [x, y, z]
-      })
-      if (p.some(v => !v)) continue                        // partly outside the ground we have: next build
-      // Мост/эстакада (max_zlev > 0): дека идёт прямой между землёй на концах, а
-      // не ползёт по рельефу — иначе над рекой/оврагом лента проваливается вниз.
-      if (+r.max_zlev > 0) deckOver(p)
-      for (const q of p) q[2] += ROAD_LIFT
-      const w = Math.max(1, +r.width || 3.5) / 2
-      const base = pos.length / 3
-      c.setHex(roadColor(r.cls))
-      for (let i = 0; i < p.length; i++) {
-        const q = p[i]
-        const p0 = p[Math.max(0, i - 1)], p1 = p[Math.min(p.length - 1, i + 1)]
-        let tx = p1[0] - p0[0], ty = p1[1] - p0[1]
-        const len = Math.hypot(tx, ty) || 1
-        tx /= len; ty /= len
-        const nx = -ty, ny = tx                             // left of the direction of travel
-        pos.push(q[0] + nx * w, q[1] + ny * w, q[2], q[0] - nx * w, q[1] - ny * w, q[2])
-        col.push(c.r, c.g, c.b, c.r, c.g, c.b)
-      }
-      for (let i = 0; i + 1 < p.length; i++) {
-        const k = base + i * 2
-        idx.push(k, k + 1, k + 3, k, k + 3, k + 2)
-      }
+  dropUnwanted(want) {
+    for (const [key, cell] of this.cells) {
+      if (want.has(key)) continue
+      this.disposeCellGroup(cell)
+      this.cells.delete(key)
     }
-    if (!idx.length) return
-    const g = new THREE.BufferGeometry()
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
-    g.setIndex(idx)
-    const m = new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 0.6, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  }
+
+  disposeCellGroup(cell) {
+    cell.active = false
+    for (const m of cell.meshes || []) m.removeFromParent()
+    for (const h of cell.holders || []) h.removeFromParent()
+    for (const g of cell.geometries || []) g.dispose()
+    for (const m of cell.materials || []) m.dispose()
+    cell.meshes = []
+    cell.holders = []
+    cell.geometries = []
+    cell.materials = []
+  }
+
+  disposeCells(keepBuffers) {
+    for (const cell of this.cells.values()) this.disposeCellGroup(cell)
+    if (!keepBuffers) {
+      for (const cell of this.cells.values()) { cell.manifest = null; cell.buffer = null; cell.status = 'idle' }
+    }
+  }
+
+  clearAll() {
+    this.disposeCells(false)
+    this.removeBuiltHolders()
+    this.cells.clear()
+    this.wanted = new Set()
+    this.centerKey = ''
+  }
+
+  // --- building meshes in the anchor frame ---------------------------------------------------
+
+  textureOf(url) {
+    const resolved = this.url(url)
+    let tex = this.textures.get(resolved)
+    if (!tex) {
+      tex = new THREE.TextureLoader().load(resolved)
+      tex.colorSpace = THREE.SRGBColorSpace
+      tex.anisotropy = 4
+      this.textures.set(resolved, tex)
+    }
+    return tex
+  }
+
+  materialOf(def) {
+    const opacity = def.opacity ?? 1
+    const alphaTest = def.alphaTest ?? 0
+    const transparent = def.transparent ?? (opacity < 1 || alphaTest > 0 || !!def.alphaMap)
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: def.roughness ?? 0.9,
+      metalness: def.metallic ?? 0,
+      side: def.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+      transparent,
+      opacity,
+      alphaTest,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     })
-    const mesh = new THREE.Mesh(g, m)
-    mesh.name = 'research roads'
-    mesh.renderOrder = 4
-    this.roads.add(mesh)
+    if (typeof def.baseColorMap === 'string' && def.baseColorMap) {
+      mat.map = this.textureOf(def.baseColorMap)
+      mat.color.setRGB(1, 1, 1)
+    }
+    if (Array.isArray(def.baseColorFactor)) mat.color.fromArray(def.baseColorFactor)
+    if (Array.isArray(def.emissiveFactor)) mat.emissive.fromArray(def.emissiveFactor)
+    mat.name = def.id || ''
+    return mat
   }
 
-  // --- junctions: the model trims every road at its mouth, so the asphalt would show a hole
-  // where the mouths meet. Its `cuts` (the twin `.json`) give each road's mouth line; their
-  // points, ordered round the node, bound the junction, and a fan stitched from the node fills
-  // it. The fill sits a hair under the ribbons and earlier in the render order, so seams do not
-  // z-fight; junction mouths on a slope follow the ground under each point ---
-  buildJunctions(a, junctions) {
+  buildReady(a) {
+    const now = performance.now()
+    for (const key of this.wanted) {
+      const cell = this.cells.get(key)
+      if (!cell || cell.status !== 'ready' || cell.active) continue
+      if (cell.retryAt && now < cell.retryAt) continue
+      const ok = this.buildCell(a, cell)
+      if (!ok) cell.retryAt = now + CELL_RETRY_MS
+    }
+  }
+
+  // Decode one cell's meshes, drape every vertex onto the ground and collect instances.
+  buildCell(a, cell) {
     const world = this.world
-    const pos = [], col = [], idx = []
-    const c = new THREE.Color()
-    for (const j of junctions) {
-      const [jx, jy] = a.geodeticToWorld(j.point[0], j.point[1], 0)
-      const zj = world.heightAt(jx, jy)
-      if (zj == null) continue
-      const mouths = []
-      for (const m of j.mouths || []) {
-        for (const [lat, lon] of [[m[0], m[1]], [m[2], m[3]]]) {
-          const [x, y] = a.geodeticToWorld(lat, lon, 0)
-          if (!mouths.some((q) => Math.hypot(q[0] - x, q[1] - y) < 0.2)) mouths.push([x, y])
+    const { manifest, buffer } = cell
+    const origin = manifest.origin
+    if (!Array.isArray(origin) || origin.length < 2) return false
+    const [ox, oy] = a.geodeticToWorld(origin[1], origin[0], 0)
+    const h0 = world.heightAt(ox, oy)
+    if (h0 == null) return false
+
+    const materialsByDef = new Map()
+    const cellMats = []
+    const cellGeoms = []
+    const built = []
+    const definitions = new Map((manifest.materials || []).map((m) => [m.id, m]))
+
+    const cleanup = () => {
+      for (const g of cellGeoms) g.dispose()
+      for (const m of cellMats) m.dispose()
+    }
+
+    const roadFallback = roadFallbackLayer(manifest)
+    for (const meshDef of manifest.meshes || []) {
+      const groupName = meshDef.layer === 'roads'
+        ? (roadFallback === 'roads' ? 'roads' : undefined)
+        : LAYER_GROUP[meshDef.layer]
+      if (!groupName) continue
+      const target = this[groupName]
+      const def = definitions.get(meshDef.material) || { id: meshDef.material }
+      let mat = materialsByDef.get(def.id)
+      if (!mat) {
+        mat = this.materialOf(def)
+        materialsByDef.set(def.id, mat)
+        cellMats.push(mat)
+      }
+      const lift = LIFT[meshDef.layer] ?? 0.1
+      for (const prim of meshDef.primitives || []) {
+        const refPos = prim.attributes?.position
+        if (!refPos) continue
+        const src = accessor(buffer, refPos)
+        const n = src.length / 3
+        const pos = new Float32Array(src.length)
+        for (let i = 0; i < n; i++) {
+          const lx = src[3 * i], ly = src[3 * i + 1], lz = src[3 * i + 2]
+          const wx = ox + lx, wy = oy + ly
+          const h = world.heightAt(wx, wy)
+          pos[3 * i] = wx
+          pos[3 * i + 1] = wy
+          pos[3 * i + 2] = (h == null ? h0 : h) + lz + lift
         }
-      }
-      if (mouths.length < 3) continue                 // degenerate mouth: no area to fill
-      mouths.sort((p, q) => Math.atan2(p[1] - jy, p[0] - jx) - Math.atan2(q[1] - jy, q[0] - jx))
-      c.setHex(roadColor(j.cls))                      // the fill takes its main arm's class colour
-      const base = pos.length / 3
-      pos.push(jx, jy, zj + ROAD_LIFT - 0.02)
-      col.push(c.r, c.g, c.b)
-      for (const m of mouths) {
-        const z = world.heightAt(m[0], m[1])
-        pos.push(m[0], m[1], (z == null ? zj : z) + ROAD_LIFT - 0.02)
-        col.push(c.r, c.g, c.b)
-      }
-      for (let i = 0; i < mouths.length; i++) {
-        idx.push(base, base + 1 + i, base + 1 + ((i + 1) % mouths.length))
+        const geom = new THREE.BufferGeometry()
+        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+        if (prim.attributes?.normal) {
+          const r = prim.attributes.normal
+          geom.setAttribute('normal', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 3))
+        } else {
+          geom.computeVertexNormals()
+        }
+        if (prim.attributes?.color) {
+          const r = prim.attributes.color
+          geom.setAttribute('color', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 4, !!r.normalized))
+        }
+        if (prim.attributes?.uv) {
+          const r = prim.attributes.uv
+          geom.setAttribute('uv', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 2))
+        }
+        if (prim.indices) geom.setIndex(new THREE.BufferAttribute(accessor(buffer, prim.indices), 1))
+        cellGeoms.push(geom)
+        const mesh = new THREE.Mesh(geom, mat)
+        mesh.name = `research ${meshDef.layer} ${meshDef.id}`
+        mesh.userData = { layer: meshDef.layer, featureIds: !!prim.featureIds }
+        built.push([target, mesh])
       }
     }
-    if (!idx.length) return
-    const g = new THREE.BufferGeometry()
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
-    g.setIndex(idx)
-    const m = new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 0.6, side: THREE.DoubleSide,
-      depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-    })
-    const mesh = new THREE.Mesh(g, m)
-    mesh.name = 'research junctions'
-    mesh.renderOrder = 3
-    this.roads.add(mesh)
+
+    for (const [target, mesh] of built) target.add(mesh)
+    cell.meshes = built.map(([, mesh]) => mesh)
+    cell.geometries = cellGeoms
+    cell.materials = cellMats
+    cell.holders = []
+    cell.active = true
+    cell.buildId = (cell.buildId || 0) + 1
+    const buildId = cell.buildId
+
+    // GLB instances from the backend: props/trees (layer props) and generated houses (instances).
+    for (const inst of manifest.instances || []) {
+      if (!inst?.model) continue
+      const targetName = inst.layer === 'instances' ? 'buildings' : 'props'
+      this.placeInstance(a, cell, inst, ox, oy, targetName, buildId)
+    }
+    return true
   }
 
-  // --- signs: one merged plate per image (the SVG), a merged post for all of them ---
-  buildSigns(a, signs) {
-    const byImage = new Map()                            // img -> merged plate geometry
-    const posts = merged()
-    const d = new THREE.Vector3(), n = new THREE.Vector3(), up = new THREE.Vector3(0, 0, 1)
-    const center = new THREE.Vector3()
-    for (const s of signs) {
-      if (!s.img) continue
-      const [x, y] = a.geodeticToWorld(s.lat, s.lon, 0)
-      const z = this.ground(x, y)
-      if (z == null) continue
-      const yaw = (s.yaw || 0) * Math.PI / 180
-      n.set(Math.sin(yaw), Math.cos(yaw), 0)             // the plate's normal: the azimuth it faces
-      d.set(Math.cos(yaw), -Math.sin(yaw), 0)            // the plate's own right-hand side
-      const w = Math.max(0.2, +s.w || 0.7), hh = Math.max(0.2, +s.hh || 0.7)
-      const h = Math.max(hh / 2 + 0.4, +s.h || 2)
-      center.set(x, y, z + h)
-      // corners, with u to the viewer's right (the plate faces n, so its right is -d)
-      const left = center.clone().addScaledVector(d, w / 2)
-      const right = center.clone().addScaledVector(d, -w / 2)
-      const lo = center.clone().addScaledVector(up, -hh / 2)
-      const hi = center.clone().addScaledVector(up, hh / 2)
-      const q = mergedFor(byImage, s.img)
-      q.quad(
-        [left.x, left.y, lo.z], [right.x, right.y, lo.z], [right.x, right.y, hi.z], [left.x, left.y, hi.z],
-        0, 0, 1, 1)
-      // the post from the ground to the plate's lower edge (a thin square prism, cheap to merge)
-      const pr = 0.045, top = z + h - hh / 2
-      posts.quad([x - pr, y - pr, z], [x + pr, y - pr, z], [x + pr, y - pr, top], [x - pr, y - pr, top])
-      posts.quad([x + pr, y + pr, z], [x - pr, y + pr, z], [x - pr, y + pr, top], [x + pr, y + pr, top])
-      posts.quad([x + pr, y - pr, z], [x + pr, y + pr, z], [x + pr, y + pr, top], [x + pr, y - pr, top])
-      posts.quad([x - pr, y + pr, z], [x - pr, y - pr, z], [x - pr, y - pr, top], [x - pr, y + pr, top])
+  placeInstance(a, cell, inst, ox, oy, targetName, buildId) {
+    const p = inst.position || [0, 0, 0]
+    const px = ox + (+p[0] || 0), py = oy + (+p[1] || 0), pz = +p[2] || 0
+    this.loadModel(inst.model).then((proto) => {
+      if (!proto || !cell.active || cell.buildId !== buildId || this.cells.get(cell.key) !== cell) return
+      const h = this.world.heightAt(px, py)
+      if (h == null) return
+      const holder = new THREE.Group()
+      holder.name = `research inst ${inst.model}`
+      const clone = proto.clone(true)
+      clone.rotation.x = Math.PI / 2            // glTF Y-up -> ENU Z-up (same as the research viewer)
+      holder.add(clone)
+      holder.position.set(px, py, h + pz + LIFT.props)
+      holder.rotation.z = inst.yaw || 0
+      holder.scale.setScalar(inst.scale || 1)
+      this[targetName].add(holder)
+      cell.holders.push(holder)
+    }).catch((e) => console.warn('research model', inst.model, e?.message || e))
+  }
+
+  // --- GLB models from the research server ---------------------------------------------------
+
+  async modelUrl(id) {
+    if (!this.atlasPromise) {
+      this.atlasPromise = fetch(this.url('/api/models'), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : { models: {} }))
+        .then((d) => { this.atlas = d?.models || {} })
+        .catch(() => { this.atlas = {} })
     }
-    const postMat = new THREE.MeshLambertMaterial({ color: 0x8d949d })
-    if (posts.idx.length) {
-      const mesh = new THREE.Mesh(posts.geometry(), postMat)
-      mesh.name = 'research sign posts'
-      this.signs.add(mesh)
-    } else postMat.dispose()
-    for (const [img, q] of byImage) {
-      if (!q.idx.length) continue
-      const mat = new THREE.MeshBasicMaterial({
-        map: textureOf(img), transparent: true, alphaTest: 0.08, side: THREE.DoubleSide, depthWrite: true,
+    await this.atlasPromise
+    const raw = this.atlas?.[id]?.url || `/api/glb/${encodeURIComponent(id)}.glb`
+    return this.url(raw)
+  }
+
+  loadModel(id) {
+    const key = `id:${id}`
+    if (!this.modelCache.has(key)) {
+      const p = this.modelUrl(id).then((url) => this.loadUrlModel(`url:${url}`, url))
+      this.modelCache.set(key, p)
+      p.catch(() => this.modelCache.delete(key))
+    }
+    return this.modelCache.get(key)
+  }
+
+  loadUrlModel(key, url) {
+    if (!this.modelCache.has(key)) {
+      const p = new GLTFLoader().loadAsync(url).then((gltf) => {
+        const root = gltf.scene || gltf.scenes?.[0]
+        if (!root) throw new Error(`empty model ${url}`)
+        return root
       })
-      const mesh = new THREE.Mesh(q.geometry(), mat)
-      mesh.name = `research signs ${img}`
-      this.signs.add(mesh)
+      this.modelCache.set(key, p)
+      p.catch(() => this.modelCache.delete(key))
+    }
+    return this.modelCache.get(key)
+  }
+
+  // --- our built GLB houses (data/buildings) -------------------------------------------------
+
+  removeBuiltHolders() {
+    for (const b of this.built.values()) {
+      if (b.holder) { b.holder.removeFromParent(); b.holder = null }
+    }
+    for (const o of [...this.buildings.children]) {
+      if (o.name.startsWith('research building ')) o.removeFromParent()
     }
   }
 
-  // --- poles: a merged cylinder set (lamps and utility poles with their heads) ---
-  buildPoles(a, poles) {
-    const q = merged(), head = merged()
-    for (const p of poles) {
-      const [x, y] = a.geodeticToWorld(p.lat, p.lon, 0)
-      const z = this.ground(x, y)
-      if (z == null) continue
-      const h = Math.max(2, +p.height || 9)
-      cylinder(q, x, y, z, h, 0.1)
-      if (p.kind === 'lamp') head.quad([x - 0.3, y - 0.09, z + h], [x + 0.3, y - 0.09, z + h],
-        [x + 0.3, y - 0.09, z + h + 0.16], [x - 0.3, y - 0.09, z + h + 0.16])
-      else if (p.kind === 'utility') {
-        const arm = 0.7
-        head.quad([x - arm, y - 0.06, z + h - 0.5], [x + arm, y - 0.06, z + h - 0.5],
-          [x + arm, y - 0.06, z + h - 0.36], [x - arm, y - 0.06, z + h - 0.36])
-      }
+  ensureBuilt(a, lat, lon) {
+    if (!this.builtCatalog) {
+      if (this.builtFetching || performance.now() < this.builtRetryAt) return
+      this.builtFetching = true
+      fetch(this.url('/api/built/models'), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : { models: [] }))
+        .then((d) => { this.builtCatalog = dedupeBuiltModels(Array.isArray(d?.models) ? d.models : []) })
+        .catch(() => { this.builtRetryAt = performance.now() + 5000 })
+        .finally(() => { this.builtFetching = false })
+      return
     }
-    if (q.idx.length) {
-      const m = new THREE.MeshLambertMaterial({ color: 0x7d838b })
-      const mesh = new THREE.Mesh(q.geometry(), m)
-      mesh.name = 'research poles'
-      this.poles.add(mesh)
+    const now = performance.now()
+    const near = new Set()
+    const toLoad = []
+    const toPlace = []
+    for (const entry of this.builtCatalog) {
+      if (!entry || !Number.isFinite(entry.lat) || !Number.isFinite(entry.lon) || !entry.glb) continue
+      const d = distM(lat, lon, entry.lat, entry.lon)
+      if (d > BUILT_RANGE_M) continue
+      near.add(entry.name)
+      let b = this.built.get(entry.name)
+      if (!b) { b = { entry, proto: null, loading: false, retryAt: 0, holder: null }; this.built.set(entry.name, b) }
+      if (b.holder) continue
+      if (b.proto) { toPlace.push([d, b]); continue }
+      if (!b.loading && now >= b.retryAt) toLoad.push([d, b])
     }
-    if (head.idx.length) {
-      const m = new THREE.MeshBasicMaterial({ color: 0x3b4048, side: THREE.DoubleSide })
-      const mesh = new THREE.Mesh(head.geometry(), m)
-      mesh.name = 'research pole heads'
-      this.poles.add(mesh)
+    // Load nearest houses first, a couple at a time: one 20 MB church must not
+    // stall the small houses next to the camera.
+    let loading = 0
+    for (const b of this.built.values()) if (b.loading) loading += 1
+    toLoad.sort((p, q) => p[0] - q[0])
+    for (const [, b] of toLoad) {
+      if (loading >= BUILT_LOAD_CONCURRENCY) break
+      loading += 1
+      b.loading = true
+      this.loadUrlModel(`built:${b.entry.name}`, this.url(b.entry.glb))
+        .then((proto) => { b.proto = proto })
+        .catch((e) => { b.retryAt = performance.now() + 5000; console.warn('research building', b.entry.name, e?.message || e) })
+        .finally(() => { b.loading = false })
     }
-  }
-}
-
-function mergedFor(map, key) {
-  let q = map.get(key)
-  if (!q) { q = merged(); map.set(key, q) }
-  return q
-}
-
-// Мост: высоту деки задаём прямой между берегами (землёй на концах полотна),
-// но ниже рельефа не опускаем — подходы и берега остаются на земле. Дека
-// рисуется той же лентой, что и дорога, только над руслом/оврагом.
-function deckOver(p) {
-  const n = p.length
-  if (n < 2) return
-  const z0 = p[0][2], z1 = p[n - 1][2]
-  for (let i = 0; i < n; i++) {
-    const deck = z0 + (z1 - z0) * (i / (n - 1))
-    if (deck > p[i][2]) p[i][2] = deck
-  }
-}
-
-// a vertical cylinder of radius r, from z to z + h, as 6 quads (merged, no THREE.CylinderGeometry copies)
-function cylinder(q, x, y, z, h, r) {
-  const N = 6
-  for (let i = 0; i < N; i++) {
-    const a0 = (i / N) * Math.PI * 2, a1 = ((i + 1) / N) * Math.PI * 2
-    const x0 = x + Math.cos(a0) * r, y0 = y + Math.sin(a0) * r
-    const x1 = x + Math.cos(a1) * r, y1 = y + Math.sin(a1) * r
-    q.quad([x0, y0, z], [x1, y1, z], [x1, y1, z + h], [x0, y0, z + h])
+    toPlace.sort((p, q) => p[0] - q[0])
+    for (const [, b] of toPlace) {
+      const entry = b.entry
+      const [x, y] = a.geodeticToWorld(entry.lat, entry.lon, 0)
+      const h = this.world.heightAt(x, y)
+      if (h == null) continue
+      const holder = new THREE.Group()
+      holder.name = `research building ${entry.name}`
+      const clone = b.proto.clone(true)
+      clone.rotation.x = Math.PI / 2              // package frame: glTF x=E, y=U, z=-N
+      holder.add(clone)
+      holder.position.set(x, y, h + 0.03)
+      this.buildings.add(holder)
+      b.holder = holder
+    }
+    for (const [name, b] of this.built) {
+      if (near.has(name)) continue
+      if (b.holder) { b.holder.removeFromParent(); b.holder = null }
+      this.built.delete(name)
+    }
   }
 }

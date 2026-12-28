@@ -309,9 +309,11 @@ const LAYERS = [
   ['layersWorld', 'Highway signs', 'Exits, mileposts, merges, speed limits', () => world.layers.signs, true],
   ['layersOsm', 'OSM roads', 'Click one to see its tags', () => osm.ways, true],
   ['layersOsm', 'Connectors', 'Overture road nodes', () => osm.nodes, true],
-  ['layersResearch', 'Our HD roads', 'beamng model at Sarapul (vmap3); the mod serves it, the overlay is a debug view', () => research.roads, false],
-  ['layersResearch', 'Our road signs', 'Detected in panoramas', () => research.signs, true],
-  ['layersResearch', 'Our poles and lamps', 'Detected in panoramas', () => research.poles, true],
+  ['layersResearch', 'Our HD roads', 'Python scene backend: 2GIS + Yandex HD, intersections, measured widths, parking', () => research.roads, true],
+  ['layersResearch', 'Our ground and parking', 'Parking lots, parks and ground from the scene cells', () => research.ground, true],
+  ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
+  ['layersResearch', 'Our trees and props', 'Trees by our tree areas and street props (Python scene backend)', () => research.props, true],
+  ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],
 ]
 // a switch row: the box, its label and an optional line of detail (also daylight_ui.js)
 function option(label, detail, on, fn) {
