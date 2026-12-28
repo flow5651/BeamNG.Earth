@@ -73,7 +73,15 @@ export const FrontSide = 0
 
 const GLTF_STUB = `
 export class GLTFLoader {
+  setDRACOLoader(loader) { this.dracoLoader = loader; return this }
   async loadAsync(url) { return { scene: { url } } }
+}
+`
+
+const DRACO_STUB = `
+export class DRACOLoader {
+  setDecoderPath(path) { this.path = path; return this }
+  setDecoderConfig(config) { this.config = config; return this }
 }
 `
 
@@ -83,11 +91,15 @@ registerHooks({
     if (specifier === 'three/addons/loaders/GLTFLoader.js') {
       return { url: 'stub:gltf', shortCircuit: true }
     }
+    if (specifier === 'three/addons/loaders/DRACOLoader.js') {
+      return { url: 'stub:draco', shortCircuit: true }
+    }
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
     if (url === 'stub:three') return { format: 'module', source: THREE_STUB, shortCircuit: true }
     if (url === 'stub:gltf') return { format: 'module', source: GLTF_STUB, shortCircuit: true }
+    if (url === 'stub:draco') return { format: 'module', source: DRACO_STUB, shortCircuit: true }
     return nextLoad(url, context)
   },
 })

@@ -133,11 +133,18 @@ const sky = new Sky(scene, root, renderer, hemi, sun)
 window.viewer = { camera, controls, world, osm, research, minimap, scene, lights, sky, offline }      // (for the browser console)
 
 const LAST = 'bnge-viewer-last'
+// Where a first visit goes when the URL carries no #lat,lon and nothing is remembered:
+// Sarapul centre (the research scene's home cell 16/42565/20309).
+const DEFAULT_PLACE = [56.4766, 53.8192]
 function remember(lat, lon) { try { localStorage.setItem(LAST, JSON.stringify([lat, lon])) } catch (e) { /* none */ } }
 function lastPlace() {
   const m = /^#(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)$/.exec(decodeURIComponent(location.hash))
   if (m) return [+m[1], +m[2]]
-  try { const v = JSON.parse(localStorage.getItem(LAST)); return Array.isArray(v) ? v : null } catch (e) { return null }
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST))
+    if (Array.isArray(v) && Number.isFinite(v[0]) && Number.isFinite(v[1])) return v
+  } catch (e) { /* none */ }
+  return DEFAULT_PLACE
 }
 
 function teleport(lat, lon, place = null) {

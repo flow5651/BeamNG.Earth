@@ -74,6 +74,12 @@ const dds = new DDSLoader()
 function loadTexture(vfs) {
   return new Promise((resolve, reject) => {
     dds.load(dataUrl(vfs), t => {
+      // DDSLoader returns an empty texture when the format is unsupported; three.js then
+      // throws every frame while uploading (t.mipmaps[0] is undefined), so reject instead.
+      if (!t?.mipmaps?.length || !t.image?.width || !t.image?.height) {
+        reject(new Error(`${vfs}: unsupported DDS format`))
+        return
+      }
       t.colorSpace = THREE.SRGBColorSpace
       t.anisotropy = 4
       resolve(t)

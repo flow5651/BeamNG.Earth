@@ -220,7 +220,8 @@ the language from the country under the camera).
    `--user-dir` defaults to `start.py`'s `.beamng_earth.json`. `--cache-dir` defaults to the
    launcher's choice, else `~/.cache/beamng-earth`.
 3. Open http://127.0.0.1:47700/ and click the minimap, or type `lat, lon`. `#lat,lon` in the URL
-   teleports on load, and the last place is remembered. Press `/` to search.
+   teleports on load; a first visit starts at Sarapul centre (`56.4766, 53.8192`), and the last
+   place is remembered. Press `/` to search.
 
 If earthd isn't running, the page says so and offers **Start the world server**. That button
 (`POST /api/earthd/start`, `src/launch.rs`) runs `run_server.bat` in a window of its own (Linux: a

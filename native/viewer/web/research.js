@@ -6,6 +6,7 @@
 // and drapes them onto earthd's ground in the current anchor's world.
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { accessor, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer } from './research-scene.js'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8787'
@@ -16,6 +17,7 @@ const MAX_RANGE_M = 40000    // our data server covers one city; elsewhere there
 const BUILT_RANGE_M = 1500   // our built GLB houses shown around the camera
 const BUILT_LOAD_CONCURRENCY = 2  // nearest first; big GLBs (churches/malls) must not block the street
 const CELL_RETRY_MS = 2000
+const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching three.js release
 
 // Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
 const LIFT = {
@@ -68,6 +70,7 @@ export class Research {
     this.inflight = 0
     this.textures = new Map()     // resolved URL -> THREE.Texture (shared across cells)
     this.modelCache = new Map()   // key -> Promise<THREE.Group>
+    this.dracoLoader = new DRACOLoader().setDecoderPath(DRACO_PATH)
     this.atlas = null
     this.atlasPromise = null
     this.builtCatalog = null
@@ -410,7 +413,9 @@ export class Research {
 
   loadUrlModel(key, url) {
     if (!this.modelCache.has(key)) {
-      const p = new GLTFLoader().loadAsync(url).then((gltf) => {
+      const loader = new GLTFLoader()
+      loader.setDRACOLoader(this.dracoLoader)
+      const p = loader.loadAsync(url).then((gltf) => {
         const root = gltf.scene || gltf.scenes?.[0]
         if (!root) throw new Error(`empty model ${url}`)
         return root
