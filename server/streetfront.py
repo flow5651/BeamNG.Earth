@@ -112,7 +112,7 @@ def tags_of(feats, i):
     return tags if isinstance(tags, dict) else {}
 
 
-def _areas(frame, cells, box, water_out=None):
+def _areas(frame, cells, box, include_paving_holes=True, water_out=None):
     """Paved destination polygons and areas to leave open, in the tile's frame. water_out: a list that gets the water
     rings too (city_frontage's Russia: a front garden is paved over to reach the house, a river is not)."""
     import plazas
@@ -162,7 +162,8 @@ def _areas(frame, cells, box, water_out=None):
                         public_green.append(rings[0])
                 elif hard:
                     paved.append(rings[0])
-                    protected.extend(rings[1:])
+                    if include_paving_holes:
+                        protected.extend(rings[1:])
                     if (area or courtyard) and not (parking or square):
                         explicit.append((rings, mat))
                 elif cls in COMMERCIAL:
@@ -178,10 +179,28 @@ def _walls(rings, lines=()):
     return roadwidth.Walls(np.concatenate(edges) if edges else np.empty((0, 4)))
 
 
+class _RingBounds:
+    """Reuse footprint bounds across the point and quad queries of one frontage tile."""
+
+    def __init__(self, rings):
+        self.rings = tuple(rings)
+        self.lo = np.array([r.min(axis=0) for r in self.rings]).reshape(-1, 2)
+        self.hi = np.array([r.max(axis=0) for r in self.rings]).reshape(-1, 2)
+        self.first = np.array([r[0] for r in self.rings]).reshape(-1, 2)
+
+    def near_points(self, points):
+        lo, hi = np.fmin.reduce(points, axis=0), np.fmax.reduce(points, axis=0)
+        rows = np.flatnonzero(np.all((self.lo <= hi) & (self.hi >= lo), axis=1))
+        return ((self.rings[i], self.lo[i], self.hi[i]) for i in rows)
+
+
 def _inside(points, rings):
     inside = np.zeros(len(points), bool)
-    for ring in rings:
-        lo, hi = ring.min(axis=0), ring.max(axis=0)
+    if not len(points):
+        return inside
+    candidates = (rings.near_points(points) if isinstance(rings, _RingBounds) else
+                  ((ring, ring.min(axis=0), ring.max(axis=0)) for ring in rings))
+    for ring, lo, hi in candidates:
         ii = np.flatnonzero(~inside & np.all((points >= lo) & (points <= hi), axis=1))
         if len(ii):
             inside[ii] = polygon.contains_points(ring, points[ii])
@@ -196,14 +215,22 @@ def _green_overlap(quads, rings, walls, lines=()):
     length = dnp.norm(delta, axis=1)
     directions = delta / np.maximum(length, 1e-9)[:, None]
     hit = walls.rays(start, directions, max(float(length.max()), .01))
-    overlap = ((hit <= length + .001) | _inside(start, rings)).reshape(quads.shape[:2]).any(axis=1)
+    overlap = (hit <= length + .001).reshape(quads.shape[:2]).any(axis=1)
+    if overlap.all():
+        return overlap
+    overlap |= _inside(start, rings).reshape(quads.shape[:2]).any(axis=1)
+    if overlap.all():
+        return overlap
+    first = rings.first if isinstance(rings, _RingBounds) else np.array([r[0] for r in rings]).reshape(-1, 2)
+    if len(lines):
+        first = np.concatenate((first, np.array([line[0] for line in lines])))
     lo, hi = quads.min(axis=1), quads.max(axis=1)
-    for ring in list(rings) + list(lines):
-        # With no crossing edges, only a polygon contained in the quad
-        # can have been missed. One vertex then suffices.
-        p = ring[0]
-        for i in np.flatnonzero(~overlap & np.all((p >= lo) & (p <= hi), axis=1)):
-            overlap[i] = polygon.contains_points(quads[i], p[None])[0]
+    # With no crossing edges, only an obstacle contained in the quad can have been missed.
+    # Its first vertex then suffices. Keep the same even-odd test, batched per quad.
+    for i in np.flatnonzero(~overlap):
+        near = np.all((first >= lo[i]) & (first <= hi[i]), axis=1)
+        if near.any():
+            overlap[i] = polygon.contains_points(quads[i], first[near]).any()
     return overlap
 
 
@@ -430,7 +457,7 @@ def _connected_depths(back, depth):
     flank = near < FRONTAGE_FLANK_M
     taper = np.where(a <= b, depth[left], depth[right]) * (1 - near / FRONTAGE_FLANK_M)
     depth[unknown[flank]] = taper[flank]
-    depth[unknown[between]] = np.interp(arc[unknown[between]], arc[known], depth[known])
+    depth[unknown[between]] = dnp.interp(arc[unknown[between]], arc[known], depth[known])
     return depth
 
 
@@ -491,6 +518,8 @@ def chunks(frame, walks, buildings, lots, carriageways, drives, box, *, shops=()
     candidates.sort(key=lambda w: not w.get("mapped"))
     if extend and residential:
         candidates.extend(_road_edges(carriageways, box))
+    target_bounds = _RingBounds(targets + green)
+    retail_bounds = _RingBounds(retail)
     for walk in candidates:
         back, normal = _back_edge(walk, carriageways)
         if back is None:
@@ -499,17 +528,21 @@ def chunks(frame, walks, buildings, lots, carriageways, drives, box, *, shops=()
         if walk.get("road_edge"):
             limit = min(limit, 15.)
         dist = walls.rays(back, normal, limit)
-        free = ~_inside(back, targets + green)
+        free = ~_inside(back, target_bounds)
         valid = free & np.isfinite(dist) & (dist >= .18)
+        in_retail = None
         if walk.get("mapped"):
             # A mapped sidewalk's position must agree with the street edge.
             hard_dist = hard_walls.rays(back, normal, limit)
             road_edge = _street_edge_distance(back, carriageways)
-            valid &= _inside(back, retail) | np.isclose(hard_dist, dist, rtol=0., atol=.08) | (road_edge <= 3.2)
+            in_retail = _inside(back, retail_bounds)
+            valid &= in_retail | np.isclose(hard_dist, dist, rtol=0., atol=.08) | (road_edge <= 3.2)
         depth = np.where(valid, dist, np.nan)
         if photo is not None and extend and retail:
             photo_depth = photo.depths(back, normal)
-            observed = free & ~valid & (photo_depth >= 1.5) & _inside(back, retail)
+            if in_retail is None:
+                in_retail = _inside(back, retail_bounds)
+            observed = free & ~valid & (photo_depth >= 1.5) & in_retail
             depth[observed] = photo_depth[observed]
         if extend:
             depth = _connected_depths(back, depth)
@@ -639,7 +672,7 @@ def widen_city_walks(walks, targets, rings, excluded, barriers, carriageways,
     return n
 
 
-def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z_at=None, redrape=False,
+def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z_at=None, redrape=False, drives=(),
                   russia=False):
     """Widen a city tile's sidewalks to its buildings outside Europe's details (widen_city_walks); the number.
     russia: the sidewalks run out to the houses' walls too (RU_FRONT_M, RU_WALK_MAX, RU_HIT: only Russia, the
@@ -648,14 +681,14 @@ def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z
     import roads
     import sidewalks
 
-    if not CITY_ON or not items or not walks:
+    if not CITY_ON or (not items and not (sidewalks.V2 and rings)) or not walks:
         return 0
     front_m = RU_FRONT_M if russia else CITY_FRONT_M
     walk_max = RU_WALK_MAX if russia else CITY_WALK_MAX
     hit = RU_HIT if russia else CITY_HIT
     box = roads.tile_bbox(tx, ty)
     targets = city_targets(items, np.array(box[:2]), dense, houses=russia)
-    if not targets:
+    if not targets and not (sidewalks.V2 and rings):
         return 0
     try:
         features = [layer for key in roads.cells_of_tile(frame, tx, ty, front_m + 2.)
@@ -668,6 +701,34 @@ def city_frontage(frame, tx, ty, md, walks, rings, items, carriageways, dense, z
     water = []
     areas = _areas(frame, features, near, water_out=water)
     barriers = barrier_lines(frame, features, near)
+    if sidewalks.V2:
+        import fast
+        fast.require(561, "sidewalk facade widths")
+        import buildings
+        # Both geotiles can see the mapped walls at a seam. A generated
+        # facade or inferred shop classification belongs to its centre tile.
+        targets = [r for r in targets if (r.min(axis=0) > np.asarray(box[:2]) + 10.).all()
+                   and (r.max(axis=0) < np.asarray(box[2:]) - 10.).all()]
+        targets.extend(buildings.near_rings(frame, tx, ty, md, margin=margin + 8., city_classes=CITY_CLASSES))
+        shapes = [(r, 1, True) for r in targets] + [(r, 2, True) for r in rings]
+        shapes.extend((r, 0, True) for r in (*areas[0], *(water if russia else areas[1])))
+        shapes.extend((line, False, False) for line in barriers)
+        # Paired carriageway edges, including parking aisles and garage access.
+        for line, half in ([(p, sp.width / 2) for _, sp, p, _ in carriageways] +
+                           [(np.asarray(ch["n"], np.float64), ch["w"] / 2) for ch in drives if len(ch.get("n", ())) > 1]):
+            for offset in (-half, half):
+                shapes.append((roads.offset_polyline(line, offset), False, False))
+        frontage = fast._ef.TownFrontage(shapes)
+        count = 0
+        for walk in walks:
+            if "pts" not in walk or any(walk.get(k) for k in ("median", "detached", "mapped", "bay_shifted")):
+                continue
+            curb, outward = sidewalks.run_geometry(walk["pts"], walk["side"], walk["w"], walk.get("end_n"))
+            widths = frontage.profile(curb, outward, walk["w"], walk.get("drives", ()), walk.get("junction", (False, False)))
+            if widths:
+                walk["front_widths"] = widths
+                count += 1
+        return count
     n = widen_city_walks(walks, targets, rings, water if russia else areas[1], barriers, carriageways,
                          front_m=front_m, walk_max=walk_max, hit=hit)
     if n:
@@ -709,7 +770,7 @@ def barrier_lines(frame, features, box):
 
 
 def tile(frame, box, features, walks, rings, items, carriageways, driveways, drives, z_at, country, left_hand,
-         photo=None, redrape=False, props=None, grass=None):
+         photo=None, redrape=False, props=None, grass=None, bands=None):
     """Common street frontage pass for anchor tiles and retained geotiles."""
     import buildings
     import europewalks
@@ -759,12 +820,12 @@ def tile(frame, box, features, walks, rings, items, carriageways, driveways, dri
         occupied = areas[0] + [parts[0] for _, _, parts, _ in bays]
         props.extend(fences.inferred_rows(frame, yards, rings, walks, carriageways, barriers, occupied,
                                          areas[1], drives, z_at, photo, residential=areas[4],
-                                         public=areas[3] + areas[5], driveways=driveways))
+                                         public=areas[3] + areas[5], driveways=driveways, bands=bands))
     return paved + marks, spots
 
 
 def finish(frame, tx, ty, md, walks, rings, items, carriageways, driveways, drives, z_at, country, left_hand,
-           redrape=False, props=None, grass=None):
+           redrape=False, props=None, grass=None, bands=None):
     import logging
     import roads
 
@@ -780,4 +841,4 @@ def finish(frame, tx, ty, md, walks, rings, items, carriageways, driveways, driv
     cache_dir = getattr(md, "cache_dir", None)
     photo = cached_photo(frame, box, cache_dir) if cache_dir and rings else None
     return tile(frame, box, features, walks, rings, items, carriageways, driveways, drives, z_at, country,
-                left_hand, photo, redrape, props, grass)
+                left_hand, photo, redrape, props, grass, bands)

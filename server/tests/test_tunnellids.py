@@ -27,6 +27,49 @@ def trench(banks=(6.5, 6.5), half=8.0):
     return z_at
 
 
+def _crossings_ref(T, R):
+    """tunnellids._crossings as it was written segment by segment (the reference its array form must equal bit for bit)."""
+    import dnp
+    sT = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(T, axis=0).T))]
+    sR = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(R, axis=0).T))]
+    out = []
+    lo, hi = T.min(axis=0), T.max(axis=0)
+    for j in range(len(R) - 1):
+        p, q = R[j], R[j + 1]
+        if (np.minimum(p, q) > hi).any() or (np.maximum(p, q) < lo).any():
+            continue
+        for i in range(len(T) - 1):
+            got = tunnellids._cross(T[i], T[i + 1], p, q)
+            if got is None:
+                continue
+            t, u = got
+            a, b = T[i + 1] - T[i], q - p
+            la, lb = dnp.hypot(*a), dnp.hypot(*b)
+            if la <= 0 or lb <= 0:
+                continue
+            sin = abs(a[0] * b[1] - a[1] * b[0]) / (la * lb)
+            c = (sT[i] + t * la, sR[j] + u * lb, float(sin))
+            if not any(abs(c[0] - o[0]) < 0.5 and abs(c[1] - o[1]) < 0.5 for o in out):
+                out.append(c)
+    return out
+
+
+class CrossingsTest(unittest.TestCase):
+    def test_array_form_equals_the_segment_loop_to_the_bit(self):
+        rng = np.random.default_rng(7)
+        n_hits = 0
+        for _ in range(60):
+            T = np.cumsum(rng.normal(0, 12.0, (rng.integers(2, 80), 2)), axis=0)
+            R = np.cumsum(rng.normal(0, 15.0, (rng.integers(2, 60), 2)), axis=0) + T[len(T) // 2] * rng.random()
+            if rng.random() < 0.3:          # (shared vertices and repeated points: the 0.5 m dedupe and zero lengths)
+                R[1:3] = T[1:3]
+                R[4:5] = R[3:4]
+            got, want = tunnellids._crossings(T, R), _crossings_ref(T, R)
+            n_hits += len(want)
+            self.assertEqual(got, want)
+        self.assertGreater(n_hits, 50)
+
+
 class LidsOfTest(unittest.TestCase):
     def test_a_square_over_a_cut_and_cover_gets_its_lid(self):
         # Suedtiroler Platz (#1): two ground roads 25 m apart over the Guertel, the DEM at the floor under both
@@ -132,6 +175,233 @@ class LidsApplyTest(unittest.TestCase):
         la, lo = self.ll([0.0], [0.0])
         z = tunnellids.Lids(_Md(f), self.raw).apply(la, lo, self.raw(la, lo))
         self.assertAlmostEqual(float(z[0]), 100.0)
+
+
+class _ShortMd:
+    """mapdata stand-in: while short, each read says a revisit fault (as mapdata.cell for a stand-in layer) and hands
+    the roads without the tunnel (what a short read leaves out); after, the whole roads. raise_: every read raises."""
+    def __init__(self, short_f, f):
+        self.short_f, self.f, self.short, self.raise_, self.calls = short_f, f, True, False, []
+
+    def cell(self, key, layers=None, kind=None):
+        import revisit
+        self.calls.append(str(key))
+        if self.raise_:
+            raise OSError("map cell unreadable")
+        if self.short:
+            revisit.fault(here=True)
+            return _Cell(self.short_f)
+        return _Cell(self.f)
+
+
+class FaultedBuildTest(unittest.TestCase):
+    """tq433: a cell's lids built from a read that was short (a fault said in its scope) or failed are returned for
+    that ask only: never kept for the process, the asker's own scope not complete; a clean build is kept, built once."""
+    ll = LidsApplyTest.ll
+
+    def setUp(self):
+        LidsApplyTest.setUp(self)
+        self.f = self.features(self.lines, ["primary", "residential"], flags=[(0, "is_tunnel")])
+        self.at = self.ll([0.0], [0.0])
+
+    def ask(self, lids):
+        import revisit
+        with revisit.scope() as b:
+            z = lids.apply(*self.at, self.raw(*self.at))
+        return float(z[0]), revisit.saveable(b)
+
+    def test_a_short_map_read_is_not_kept(self):
+        md = _ShortMd(self.features(self.lines, ["primary", "residential"]), self.f)
+        lids = tunnellids.Lids(md, self.raw)
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 100.0)                # (no tunnel read: no lid)
+        self.assertFalse(clean, "the asker's scope has the short read")
+        self.assertEqual(len(lids.cells), 0, "a short build is not kept")
+        md.short = False
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 106.5, delta=0.05)    # (built again from the whole read: the lid)
+        self.assertTrue(clean)
+
+    def test_a_short_elevation_read_is_not_kept(self):
+        trench_raw, state = self.raw, {"short": True}
+
+        def raw(la, lo):
+            import revisit
+            if state["short"]:
+                revisit.fault(here=True)                # (a stand-in DEM tile, as dem._replay)
+                return np.full(np.shape(la), 100.0)     # (flat: no trench, no lid)
+            return trench_raw(la, lo)
+        lids = tunnellids.Lids(_Md(self.f), raw)
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 100.0)
+        self.assertFalse(clean)
+        self.assertEqual(len(lids.cells), 0)
+        state["short"] = False
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 106.5, delta=0.05)
+        self.assertTrue(clean)
+
+    def test_a_failed_read_is_a_fault(self):
+        md = _ShortMd(self.f, self.f)
+        md.raise_ = True
+        lids = tunnellids.Lids(md, self.raw)
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 100.0)
+        self.assertFalse(clean, "no lids for want of the map: the asker is not kept")
+        self.assertEqual(len(lids.cells), 0)
+
+    def test_a_clean_build_is_kept_and_built_once(self):
+        md = _ShortMd(self.f, self.f)
+        md.short = False
+        lids = tunnellids.Lids(md, self.raw)
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 106.5, delta=0.05)
+        self.assertTrue(clean)
+        n = len(md.calls)
+        self.assertEqual(len(lids.cells), n)
+        self.assertEqual(sorted(md.calls), sorted(set(md.calls)), "each cell read once")
+        z, clean = self.ask(lids)
+        self.assertAlmostEqual(z, 106.5, delta=0.05)
+        self.assertTrue(clean)
+        self.assertEqual(len(md.calls), n, "served from the memo")
+
+
+class _HookMd:
+    """mapdata stand-in whose read runs read(key) (the fault it says), then hands the roads layer."""
+    def __init__(self, f, read):
+        self.f, self.read = f, read
+
+    def cell(self, key, layers=None, kind=None):
+        self.read(key)
+        return _Cell(self.f)
+
+
+class FaultReportTest(unittest.TestCase):
+    """tq433 (Codex impl P2, P3): the lids' own scope must not hold back the faults of a caller no scope covers (the
+    process's at once, as with no scope: another thread's build running meanwhile is not kept), and a fault said in a
+    pool task the build hands work to is the build's (not kept) and its scoped asker's."""
+
+    def setUp(self):
+        FaultedBuildTest.setUp(self)
+        self.lids_key = "k"
+
+    ll = LidsApplyTest.ll
+
+    def test_an_unscoped_callers_fault_is_the_processs_at_once(self):
+        import threading
+        import revisit
+        faulted, go = threading.Event(), threading.Event()
+
+        def read(key):
+            revisit.fault()             # (an ordinary fault, the build goes on)
+            faulted.set()
+            self.assertTrue(go.wait(10))
+        lids = tunnellids.Lids(_HookMd(self.f, read), self.raw)
+        a = threading.Thread(target=lambda: lids._cell(mapcells_key()))
+        with revisit.scope() as other:  # (thread B's build, running while A builds the cell)
+            a.start()
+            self.assertTrue(faulted.wait(10))
+            saved = revisit.saveable(other)
+            go.set()
+        a.join(10)
+        self.assertFalse(saved, "the fault reached the process at once")
+        self.assertEqual(len(lids.cells), 0)
+
+    def test_an_unscoped_callers_fault_is_the_processs_during_the_fault_call(self):
+        """(Codex impl2 P2) BNGE_REVISIT_SITES on: thread A paused inside fault() at its first site lookup; thread B's
+        open scope is already not saveable there (the base said the process's fault before any site lookup)."""
+        import threading
+        from unittest import mock
+        import revisit
+        at_site, go, paused = threading.Event(), threading.Event(), []
+
+        def site():
+            if threading.current_thread() is a and not paused:
+                paused.append(1)
+                at_site.set()
+                self.assertTrue(go.wait(10))
+            return "test.site"
+        lids = tunnellids.Lids(_HookMd(self.f, lambda key: revisit.fault()), self.raw)
+        a = threading.Thread(target=lambda: lids._cell(mapcells_key()))
+        with mock.patch.object(revisit, "SITES", True), mock.patch.object(revisit, "_site", site):
+            with revisit.scope() as other:
+                a.start()
+                self.assertTrue(at_site.wait(10))
+                saved = revisit.saveable(other)
+                go.set()
+            a.join(10)
+        self.assertFalse(saved, "the process's fault said before its site is looked up")
+        self.assertEqual(len(lids.cells), 0)
+
+    def test_an_unscoped_callers_here_fault_stays_its_own(self):
+        import threading
+        import revisit
+        faulted, go = threading.Event(), threading.Event()
+
+        def read(key):
+            revisit.fault(here=True)    # (said where read: nothing else read it, as with no scope)
+            faulted.set()
+            self.assertTrue(go.wait(10))
+        lids = tunnellids.Lids(_HookMd(self.f, read), self.raw)
+        a = threading.Thread(target=lambda: lids._cell(mapcells_key()))
+        with revisit.scope() as other:
+            a.start()
+            self.assertTrue(faulted.wait(10))
+            go.set()
+            a.join(10)
+        self.assertTrue(revisit.saveable(other), "a here fault of an uncovered thread is no one else's")
+        self.assertEqual(len(lids.cells), 0, "but the lids built on it are not kept")
+
+    def _pool_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import revisit
+        pool = ThreadPoolExecutor(1)
+        self.addCleanup(pool.shutdown)
+
+        def read(key):
+            fn, own = revisit.task(lambda: revisit.fault(here=True))   # (a load in the pool, as dem / mapdata's)
+            revisit.bind(pool.submit(fn), own).result()
+        return read
+
+    def test_a_pool_tasks_fault_is_the_builds_and_its_askers(self):
+        import revisit
+        lids = tunnellids.Lids(_HookMd(self.f, self._pool_read()), self.raw)
+        with revisit.scope() as asker:
+            lids._cell(mapcells_key())
+        self.assertFalse(revisit.saveable(asker))
+        self.assertEqual(len(lids.cells), 0)
+
+    def test_a_pool_tasks_fault_unscoped_is_not_kept(self):
+        lids = tunnellids.Lids(_HookMd(self.f, self._pool_read()), self.raw)
+        lids._cell(mapcells_key())
+        self.assertEqual(len(lids.cells), 0)
+
+
+def mapcells_key():
+    import mapcells
+    return mapcells.CellKey(mapcells.ZOOM, 100, 100)
+
+
+class OneBuildTest(unittest.TestCase):
+    def test_two_askers_of_a_cell_build_it_once(self):
+        import threading
+        import time
+        lids = tunnellids.Lids(None, None)
+        calls = []
+
+        def build(key):
+            calls.append(key)
+            time.sleep(0.2)
+            return 1.0, 2.0, []
+        lids._build = build
+        out = []
+        ts = [threading.Thread(target=lambda: out.append(lids._cell("k"))) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(calls, ["k"])
+        self.assertEqual(out, [(1.0, 2.0, [])] * 4)
 
 
 if __name__ == "__main__":

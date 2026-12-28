@@ -11,9 +11,11 @@ import math
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -24,8 +26,11 @@ import credits  # noqa: E402
 import dem as demmod  # noqa: E402
 import earthd  # noqa: E402
 import farfield as ff  # noqa: E402
+import genground  # noqa: E402
 import geodesy  # noqa: E402
 import imagery  # noqa: E402
+import imagery_regional  # noqa: E402
+import standins  # noqa: E402
 import netfetch  # noqa: E402
 import polardem  # noqa: E402
 import test_server  # noqa: E402
@@ -57,9 +62,11 @@ class WordingTest(unittest.TestCase):
         for name, text in credits.IMAGERY.items():
             self.assertTrue(imagery.SOURCES[name].attribution.startswith(text), name)
         # EOX: their prescribed June 2026 wording, with the layer's data year
-        self.assertIn("Copernicus Sentinel data 2023)", credits.IMAGERY["eox2023"])
         self.assertIn("Copernicus Sentinel data 2016 & 2017)", credits.IMAGERY["eox2016"])
-        self.assertEqual(set(credits.IMAGERY), set(imagery.SOURCES))
+        self.assertNotIn("eox2023", credits.IMAGERY, "EOX 2023 (CC BY-NC-SA) is not a source")
+        # (a source sharing another's tiles, bngs2fine, is credited as that one: imagery.store_of)
+        self.assertEqual(set(credits.IMAGERY), {n for n, s in imagery.SOURCES.items()
+                                                if not s.store and n != standins.ALT})
 
     def test_elevation_and_weather(self):
         self.assertEqual(set(credits.ELEVATION), {demmod.MAPTERHORN["name"], demmod.AWS["name"], polardem.SOURCE,
@@ -77,12 +84,12 @@ class WordingTest(unittest.TestCase):
         self.assertIn("Mapterhorn", earthd.ELEVATION_CREDIT)
 
     def test_line(self):
-        ids = {"dem:aws-terrarium", "img:eox2023", "wx:open-meteo", "img:usgs", "dem:mapterhorn"}
-        self.assertEqual(credits.ordered(ids), ["img:usgs", "img:eox2023", "dem:mapterhorn", "dem:aws-terrarium",
+        ids = {"dem:aws-terrarium", "img:eox2016", "wx:open-meteo", "img:usgs", "dem:mapterhorn"}
+        self.assertEqual(credits.ordered(ids), ["img:usgs", "img:eox2016", "dem:mapterhorn", "dem:aws-terrarium",
                                                 "wx:open-meteo"])
         text = credits.line(ids)
         # short names (the user, 2026-10-18); the full wordings stay in the settings page and CREDITS.md
-        self.assertEqual(text, "Imagery: USGS, EOX Sentinel-2 cloudless 2023 (Copernicus)"
+        self.assertEqual(text, "Imagery: USGS, EOX Sentinel-2 cloudless 2016 (Copernicus)"
                          " | Elevation: Mapterhorn, AWS Terrain Tiles / Mapzen | Weather: Open-Meteo")
         self.assertEqual(credits.line({"img:eox2016"}, far=True),
                          "Far imagery: EOX Sentinel-2 cloudless 2016 (Copernicus)")
@@ -106,11 +113,87 @@ class WordingTest(unittest.TestCase):
         for i in ("img:usgs", "dem:mapterhorn"):
             kind = "Imagery: " if i.startswith("img:") else "Elevation: "
             self.assertIn(f'"{kind}{credits.full_label(i)}"', text, i)
-        self.assertIn(f'"{credits.IMAGERY["eox2023"]}"', text)
+        self.assertIn(f'"{credits.IMAGERY["eox2016"]}"', text)
         self.assertIn(f'"{credits.full_label("dem:aws-terrarium")}"', text)
         self.assertIn(f'"{weather.CREDIT}"', text)
+        self.assertIn(f'"{credits.full_label(credits.IMS_ID)}"', text)
         for name in (demmod.MAPTERHORN["name"], demmod.AWS["name"]):
             self.assertIn(credits.ELEVATION[name], earthd.ELEVATION_CREDIT, name)
+
+    def test_local_snow_credit(self):
+        server = earthd.Server.__new__(earthd.Server)
+        server.imagery = None
+        server.weather = object()
+        server.snow = types.SimpleNamespace(field=None)
+        citation = credits.full_label(credits.IMS_ID)
+        self.assertIn("DOI 10.7265/N52R3PMC", citation)
+        self.assertEqual(credits.label(credits.IMS_ID), "NOAA IMS")
+        self.assertNotIn(citation, server.attribution())
+        server.snow.field = object()
+        expected = "; ".join((weather.CREDIT, citation, earthd.ELEVATION_CREDIT))
+        self.assertEqual(server.attribution_rest(), expected)
+        self.assertEqual(server.attribution(), expected)
+
+    # Every imagery provider credited before the credit pass (2026-12-14): the pass changes wordings, never the list
+    PROVIDERS = {"au_nsw", "au_tas", "austria", "bcortho", "bngaer", "bngs2", "ct2023", "czechia", "dc2025", "de_bayern",
+                 "de_berlin", "de_bw", "de_hessen", "de_nds", "de_nrw", "delaware", "eox2016", "estonia", "flanders",
+                 "france", "hongkong", "indiana", "it_bolzano", "it_pcn", "japan", "luxembourg", "ma2025", "md6in",
+                 "naip", "naipusda", "ncarolina", "netherlands", "newjersey", "newyork", "ohio", "ontario", "penn",
+                 "poland", "pt_dgt2018", "pt_dgt2021", "spain", "swiss", "usgs", "vermont", "virginia"}
+    # What each licence asks the credit to carry (~/bnge-aiops/handoffs/tq-provider-terms.md, 2026-12-14): the
+    # modification note (CC BY 4.0 3(a)(1)(B), dl-de/by-2-0 clause 3, Hesse's HVGG section 18, GSI's processed note,
+    # CUZK's description of the changes, Bavaria's "whether changes were made"), the years / dates and the forms
+    REQUIRED = {
+        "dc2025": ["(CC BY 4.0)", "data changed"],
+        "pt_dgt2021": ["2021", "(CC BY 4.0)", "data changed"],
+        "pt_dgt2018": ["2018", "(CC BY 4.0)", "data changed"],
+        "spain": ["Obra derivada de PNOA", "CC-BY 4.0 scne.es", "2026", "data changed"],
+        "netherlands": ["Beeldmateriaal.nl / PDOK", "data changed"],     # (its licence field unread: not required)
+        "austria": ["Datenquelle: basemap.at", "(CC BY 4.0)", "data changed"],
+        "it_bolzano": ["Consorzio dei Comuni", "2024", "CC BY 4.0", "data changed"],
+        # (the changes described true for both uses: the map re-encodes the tiles, the terrain reprojects and grades them)
+        "czechia": ["CUZK, 2026", "CC BY 4.0",
+                    "data changed (re-encoded for the map; reprojected and processed for terrain)"],
+        "estonia": ["Land and Spatial Development Board", "2026", "opendata-licence", "data changed"],
+        "de_bayern": ["Bayerische Vermessungsverwaltung - www.geodaten.bayern.de", "CC BY 4.0", "data changed"],
+        "de_bw": ["LGL-BW (2026) dl-de/by-2-0, www.lgl-bw.de", "data changed"],
+        "de_nds": ["LGLN (2026) CC BY 4.0", "data changed"],
+        "de_hessen": ["HVBG Hessen", "HVGG", "data changed"],
+        "japan": ["Made by processing", "Geospatial Information Authority of Japan", "(c) Axelspace"],
+        "hongkong": ["Aerial Photograph from Lands Department"],
+        # (licence not confirmed: the service's own text, quoted, or none claimed; tq-credits-open-licences.md)
+        "au_tas": ["Creative Commons BY-NC-ND 3.0 AU (c) State of Tasmania"],
+        "au_nsw": ["Spatial Services NSW", "Creative Commons Attribution", "data changed"],
+        "it_pcn": ["Geoportale Nazionale", "AGEA", "data changed"],
+        "bcortho": ["LidarBC", "Province of British Columbia", "data changed"],
+    }
+    # ... and what the credits must not claim (the wrong records, the licences we cannot back)
+    FORBIDDEN = {
+        "de_nds": ["dl-de/by"], "it_bolzano": ["Autonome Provinz"], "au_nsw": ["CC BY 4.0"],
+        "it_pcn": ["CC BY"], "bcortho": ["Open Government Licence", "OGL"], "de_hessen": ["dl-de/zero"],
+    }
+
+    def test_credit_pass_keeps_every_provider(self):
+        self.assertEqual(set(credits.IMAGERY), self.PROVIDERS)
+
+    def test_credits_carry_what_the_licences_ask(self):
+        for name, parts in self.REQUIRED.items():
+            for part in parts:
+                self.assertIn(part, credits.IMAGERY[name], name)
+        for name, parts in self.FORBIDDEN.items():
+            for part in parts:
+                self.assertNotIn(part, credits.IMAGERY[name], name)
+                self.assertNotIn(part, credits.label(f"img:{name}"), name)
+
+    def test_imagery_credits_match_credits_md(self):
+        """Each imagery credit the settings page shows (hello.attribution: the chain's own wordings) is quoted word
+        for word in a CREDITS.md row, which names its --imagery source."""
+        text = (Path(__file__).resolve().parents[2] / "CREDITS.md").read_text()
+        for name in [*imagery_regional.REGIONAL, "bcortho"]:
+            if name in imagery.DEFAULT_CHAIN:       # (BNE_BCORTHO=0 leaves bcortho out of the chain, not the docs)
+                self.assertIn(imagery.SOURCES[name].attribution, imagery.ATTRIBUTION, name)
+            self.assertIn(f'"{credits.IMAGERY[name]}"', text, name)
+            self.assertIn(f'source "{name}"', text, name)
 
     def test_ascii_only(self):
         """The game's UI font lacks most non-ASCII glyphs (the settings page found it): the overlay
@@ -213,8 +296,8 @@ class TileSourcesTest(unittest.TestCase):
         frame = geodesy.EnuFrame(LAT, LON)
         t = ff.tile_of("-1_3_-5")
         dem = ServedDem(split_lon=-1000)            # AWS everywhere
-        ids = credits.tile_sources(frame, t.bbox, dem, 15, {"usgs": 60000, "eox2023": 12, "none": 5, "deshadow": 9})
-        self.assertEqual(ids, {"img:usgs", "img:eox2023", "dem:aws-terrarium"})
+        ids = credits.tile_sources(frame, t.bbox, dem, 15, {"usgs": 60000, "eox2016": 12, "none": 5, "deshadow": 9})
+        self.assertEqual(ids, {"img:usgs", "img:eox2016", "dem:aws-terrarium"})
         self.assertEqual(credits.tile_sources(frame, t.bbox, dem, 15, None), {"dem:aws-terrarium"})
         self.assertEqual(credits.tile_sources(frame, t.bbox, test_server.FakeDem(), 15, {"eox2016": 1}),
                          {"img:eox2016"})                # a DEM without providers: imagery only
@@ -222,7 +305,7 @@ class TileSourcesTest(unittest.TestCase):
                          {"dem:aws-terrarium"})
         # --colormatch: texels the seam feather corrected name its S2 references (not a source itself)
         self.assertEqual(credits.tile_sources(frame, t.bbox, dem, 15, {"usgs": 65536, "colormatch": 65536}),
-                         {"img:usgs", "img:eox2023", "img:eox2016", "dem:aws-terrarium"})
+                         {"img:usgs", "img:bngs2", "img:eox2016", "dem:aws-terrarium"})
         self.assertEqual(credits.tile_sources(frame, t.bbox, dem, 15, {"usgs": 65536, "colormatch": 0}),
                          {"img:usgs", "dem:aws-terrarium"})
 
@@ -251,14 +334,15 @@ class ServerTileCreditsTest(unittest.TestCase):
         east = s.make_tile(a, ff.tile_of("-1_8_0"))
         far_east = s.make_tile(a, ff.tile_of("-1_20_0"))
         usgs = s.make_tile(a, ff.tile_of("-1_160_0"))           # 20 km east
-        self.assertEqual(west.credits, {"img:eox2023", "dem:mapterhorn"})
-        self.assertEqual(east.credits, {"img:eox2023", "dem:mapterhorn"})
-        self.assertEqual(far_east.credits, {"img:eox2023", "dem:aws-terrarium"})
+        self.assertEqual(west.credits, {"img:eox2016", "dem:mapterhorn"})
+        self.assertEqual(east.credits, {"img:eox2016", "dem:mapterhorn"})
+        self.assertEqual(far_east.credits, {"img:eox2016", "dem:aws-terrarium"})
         self.assertEqual(usgs.credits, {"img:usgs", "dem:aws-terrarium"})
         coarse = s.make_tile(a, ff.tile_of("9_0_0"))        # 256 m texels, z9: USGS starts at z10
-        self.assertIn("img:eox2023", coarse.credits)
+        self.assertIn("img:eox2016", coarse.credits)
         self.assertNotIn("img:usgs", coarse.credits)
 
+    @mock.patch.object(genground, "ON", False)      # (the 1 m photos' credits: BNE_GEN_GROUND=off)
     def test_palette_tile_has_no_imagery_credit(self):
         s, a = self.make(credits.Credits())
 
@@ -275,6 +359,7 @@ class ServerTileCreditsTest(unittest.TestCase):
         self.assertTrue(info.stale)
         self.assertEqual(info.credits, {"dem:mapterhorn"})      # no imagery: elevation only
 
+    @mock.patch.object(genground, "ON", False)      # (the 1 m photos' credits: BNE_GEN_GROUND=off)
     def test_retexture_updates_the_sources(self):
         """--colormatch: a stale tile's texture rendered again takes the new render's sources (the
         corrected texture names the S2 references; the DEM part stays)."""
@@ -292,7 +377,7 @@ class ServerTileCreditsTest(unittest.TestCase):
         self.addCleanup(s.imagery.close)
         info = s.retexture(a, t, prev)
         self.assertEqual(info.rev, 1)
-        self.assertEqual(info.credits, {"img:usgs", "img:eox2023", "img:eox2016", "dem:aws-terrarium"})
+        self.assertEqual(info.credits, {"img:usgs", "img:bngs2", "img:eox2016", "dem:aws-terrarium"})
 
     def test_off_by_default(self):
         import inspect
@@ -314,8 +399,8 @@ class MessageTest(unittest.TestCase):
 
     def test_near_far_split(self):
         tiles = {(1, "a"): self.info("img:usgs", "dem:mapterhorn"),
-                 (1, "b"): self.info("img:eox2023", "dem:mapterhorn"),
-                 (1, "c"): self.info("img:eox2023", "dem:aws-terrarium"),
+                 (1, "b"): self.info("img:bngs2", "dem:mapterhorn"),
+                 (1, "c"): self.info("img:eox2016", "dem:aws-terrarium"),
                  (0, "d"): self.info("img:eox2016"),             # a previous anchor's tile, still shown
                  (1, "e"): self.info()}                           # a palette tile on the synthetic DEM
         shown = {(1, "a"): (-64, -64, 64, 64), (1, "b"): (1900, 0, 2100, 100),   # 1.9 km: near
@@ -323,9 +408,9 @@ class MessageTest(unittest.TestCase):
                  (1, "e"): (0, 0, 10, 10), (1, "gone"): (0, 0, 1, 1)}           # evicted record: skipped
         c = conn_stub(shown, tiles)
         m = credits.Credits().message(c)
-        self.assertEqual(m["ids"], ["img:usgs", "img:eox2023", "dem:mapterhorn"])
+        self.assertEqual(m["ids"], ["img:usgs", "img:bngs2", "dem:mapterhorn"])
         self.assertEqual(m["farIds"], ["img:eox2016", "dem:aws-terrarium"])     # near sources not repeated
-        self.assertEqual(m["near"], "Imagery: USGS, EOX Sentinel-2 cloudless 2023 (Copernicus) | Elevation: Mapterhorn")
+        self.assertEqual(m["near"], "Imagery: USGS, ESA WorldCover Sentinel-2 2021 (Copernicus) | Elevation: Mapterhorn")
         self.assertEqual(m["far"], "Far imagery: EOX Sentinel-2 cloudless 2016 (Copernicus)"
                          " | Far elevation: AWS Terrain Tiles / Mapzen")
         self.assertEqual((m["type"], m["v"]), ("credits", credits.VERSION))
@@ -333,8 +418,8 @@ class MessageTest(unittest.TestCase):
         # the player moves east: b and c near, a still within 2 km
         c.focus = (2000.0, 0.0)
         m = credits.Credits().message(c)
-        self.assertEqual(m["ids"], ["img:usgs", "img:eox2023", "dem:mapterhorn", "dem:aws-terrarium"])
-        self.assertEqual(m["farIds"], ["img:eox2016"])
+        self.assertEqual(m["ids"], ["img:usgs", "img:eox2016", "img:bngs2", "dem:mapterhorn", "dem:aws-terrarium"])
+        self.assertEqual(m["farIds"], [])
         # a smaller radius: only the tile under the player
         c.focus = (0.0, 0.0)
         m = credits.Credits(near_m=100).message(c)
@@ -363,7 +448,7 @@ class MessageTest(unittest.TestCase):
         until its tiles are NEAR_HYST_M beyond the radius, instead of one message per check."""
         now = [100.0]
         cred = credits.Credits(clock=lambda: now[0])
-        tiles = {(1, "a"): self.info("img:usgs"), (1, "b"): self.info("img:eox2023")}
+        tiles = {(1, "a"): self.info("img:usgs"), (1, "b"): self.info("img:eox2016")}
         c = conn_stub({(1, "a"): (0, 0, 10, 10), (1, "b"): (2010.5, 0, 2100, 100)}, tiles, cred=cred)
         c.loop = FakeLoop()
         c.send = c.sent.append
@@ -373,13 +458,13 @@ class MessageTest(unittest.TestCase):
             now[0] += 1.0
             t.poke(c)
             c.loop.run()
-        self.assertEqual([m["farIds"] for m in c.sent], [["img:eox2023"], []])
+        self.assertEqual([m["farIds"] for m in c.sent], [["img:eox2016"], []])
         # well beyond the radius + the hysteresis: far again
         c.focus = (10.0 - credits.NEAR_HYST_M - 1, 0.0)
         now[0] += 1.0
         t.poke(c)
         c.loop.run()
-        self.assertEqual(c.sent[-1]["farIds"], ["img:eox2023"])
+        self.assertEqual(c.sent[-1]["farIds"], ["img:eox2016"])
         self.assertEqual(len(c.sent), 3)
 
 
@@ -432,14 +517,14 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(len(c.sent), 1)
         # a change: sent at the next check, never sooner than the interval after the last one
         c.shown[(1, "b")] = (5000, 0, 5100, 100)
-        self.tiles[(1, "b")] = types.SimpleNamespace(credits=frozenset({"img:eox2023"}))
+        self.tiles[(1, "b")] = types.SimpleNamespace(credits=frozenset({"img:eox2016"}))
         self.now += 0.1
         t.poke(c)
         self.assertAlmostEqual(loop.calls[0].delay, 0.9)
         self.now += 0.9
         loop.run()
         self.assertEqual(len(c.sent), 2)
-        self.assertEqual(c.sent[-1]["farIds"], ["img:eox2023"])
+        self.assertEqual(c.sent[-1]["farIds"], ["img:eox2016"])
         # a long pause: checked at once
         self.now += 10
         t.poke(c)
@@ -501,10 +586,10 @@ class SessionCreditsTest(test_server.ServerHarness):
         last = got[-1]
         # near the player: EOX 2023 (FakeImagery's USGS starts ~15 km east), Mapterhorn (AWS from
         # ~27 km east), the weather from the fake fetch
-        self.assertEqual(last["ids"], ["img:eox2023", "dem:mapterhorn", "wx:open-meteo"])
+        self.assertEqual(last["ids"], ["img:eox2016", "dem:mapterhorn", "wx:open-meteo"])
         # the far field (80 km): USGS and AWS east of their limits
         self.assertEqual(last["farIds"], ["img:usgs", "dem:aws-terrarium"])
-        self.assertEqual(last["near"], "Imagery: EOX Sentinel-2 cloudless 2023 (Copernicus) | Elevation: Mapterhorn"
+        self.assertEqual(last["near"], "Imagery: EOX Sentinel-2 cloudless 2016 (Copernicus) | Elevation: Mapterhorn"
                          " | Weather: Open-Meteo")
         self.assertEqual(last["far"], "Far imagery: USGS | Far elevation: AWS Terrain Tiles / Mapzen")
         # only on change: every message differs from the one before
@@ -533,30 +618,55 @@ class SessionCreditsTest(test_server.ServerHarness):
         later = self.credits_msgs(moving + c.drain(3 * self.INTERVAL))
         self.assertTrue(later)
         self.assertEqual(later[-1]["ids"], ["img:usgs", "dem:aws-terrarium", "wx:open-meteo"])
-        self.assertEqual(later[-1]["farIds"], ["img:eox2023", "dem:mapterhorn"])
+        self.assertEqual(later[-1]["farIds"], ["img:eox2016", "dem:mapterhorn"])
 
     def test_throttle_in_session(self):
-        """Many swaps and poses: messages at least one interval apart (server send times)."""
-        sent = []
-        conn_send = earthd.Connection.send
+        """Many swaps and poses: at most one credits check per interval (server clock), the pokes in between folded into
+        the scheduled check, and every message sent by a check: messages at least one interval apart."""
+        # (by the throttle's own decisions, not by how many messages a stretch of wall time saw: under the gates'
+        # SCHED_IDLE load the tiles of 3 s of poses were shown too late for a second message, gates 291 and 294)
+        clock = self.server.credits.clock
+        checks, pokes, sent, in_check = [], [], [], []
+        poke, check, conn_send = credits.Tracker.poke, credits.Tracker.check, earthd.Connection.send
+
+        def poke_w(tr, conn):
+            pokes.append(tr.timer is not None or clock() - tr.last_check < self.INTERVAL)   # early: to be folded
+            poke(tr, conn)
+
+        def check_w(tr, conn):
+            in_check.append(True)
+            try:
+                check(tr, conn)
+            finally:
+                in_check.pop()
+            checks.append(tr.last_check)
 
         def send(conn, msg):
             if msg.get("type") == "credits":
-                sent.append(self.server.credits.clock())
+                sent.append((clock(), bool(in_check)))
             conn_send(conn, msg)
-        earthd.Connection.send = send
+        credits.Tracker.poke, credits.Tracker.check, earthd.Connection.send = poke_w, check_w, send
+        self.addCleanup(setattr, credits.Tracker, "poke", poke)
+        self.addCleanup(setattr, credits.Tracker, "check", check)
         self.addCleanup(setattr, earthd.Connection, "send", conn_send)
         c = self.c
         self.hello()
         aid = self.prepare_anchor(1, LAT, LON)["anchorId"]
         c.send({"type": "commit_anchor", "anchorId": aid})
-        for i in range(30):                         # 10 poses a second, the tiles swapping under the car
+        end = time.monotonic() + 120                # (a hang guard only)
+        i = 0
+        # 10 poses a second, the tiles swapping under the car, until the throttle has folded pokes into a few checks
+        while i < 30 or not (len(checks) >= 4 and sum(pokes) >= 8 and sent):
+            self.assertLess(time.monotonic(), end, (len(checks), sum(pokes), len(sent)))
             self.pose(aid, i * 60.0, 0, vx=600)
             c.drain(0.1)
+            i += 1
         c.drain(3 * self.INTERVAL)
-        self.assertGreaterEqual(len(sent), 2)
-        gaps = [b - a for a, b in zip(sent, sent[1:])]
+        self.assertTrue(all(by_check for _, by_check in sent), "credits sent outside a throttled check")
+        gaps = [b - a for a, b in zip(checks, checks[1:])]
         self.assertGreaterEqual(min(gaps), self.INTERVAL * 0.95, gaps)
+        gaps = [b - a for (a, _), (b, _) in zip(sent, sent[1:])]
+        self.assertGreaterEqual(min(gaps, default=self.INTERVAL), self.INTERVAL * 0.95, gaps)
 
 
 class DefaultServerTest(test_server.ServerHarness):
@@ -575,6 +685,51 @@ class DefaultServerTest(test_server.ServerHarness):
         seen += self.c.drain(0.5)
         self.assertFalse([m for m in seen if m["type"] == "credits"])
         self.assertIsNone(self.conn().credits.msg)
+
+
+class MapCreditsHelloTest(test_server.ServerHarness):
+    """hello.imageryCredits (the world map's credits by area) come from the map's own chain (earthd.map_imagery), not the
+    ground's: with the generated ground on the ground's chain is Sentinel-2 alone while the map draws the whole chain
+    (Codex r1 finding 6 on #1613: the map showed regional photos and credited only Sentinel-2). hello.attribution (the
+    ground's credit line) is unchanged."""
+    near_visual = "mesh"
+    with_imagery = True
+    cells = 64
+
+    def hello_msg(self):
+        self.c.send({"type": "hello", "protocol": 4, "format": self.MOD_FORMAT, "modVersion": "0.4.0"})
+        m, _ = self.c.until(lambda m: m["type"] == "hello", timeout=10)
+        return m
+
+    def setUp(self):
+        super().setUp()
+        # the generated ground's chain (genground.chain of the default chain: Sentinel-2 alone), as --ground generated
+        # sets it (earthd main)
+        self.server.imagery.close()
+        self.server.imagery = test_server.FakeImagery(os.path.join(self.tmp.name, "cache", "imagery"),
+                                                      chain=genground.chain(imagery.DEFAULT_CHAIN))
+
+    def test_map_chain_credits(self):
+        self.assertNotIn("flanders", [s_.name for s_ in self.server.imagery.chain])
+        ground = self.server.imagery.credits_by_area()
+        line = self.server.attribution()
+        flanders = imagery.SOURCES["flanders"]
+        self.assertNotIn(flanders.attribution, [c[0] for c in ground], "the ground's chain has no regional source")
+        m = self.hello_msg()
+        self.assertEqual(m["imageryCredits"], ground, "no map tiles: the ground's chain")
+        net = netfetch.Fetcher(offline=True)
+        mim = imagery.Imagery(os.path.join(self.tmp.name, "cache", "imagery"), ["flanders", "bngs2", "eox2016"],
+                              fetcher=net)
+        self.addCleanup(mim.close)
+        self.server.map_tiles = types.SimpleNamespace(imagery=mim)
+        m = self.hello_msg()
+        got = {c[0]: c[1:] for c in m["imageryCredits"]}
+        self.assertIn(flanders.attribution, got, "the map's regional source is credited")
+        s_, w_, n_, e_ = flanders.bounds
+        self.assertEqual(got[flanders.attribution], [w_, s_, e_, n_], "with its box")
+        self.assertEqual(m["imageryCredits"], mim.credits_by_area())
+        self.assertEqual(m["attribution"], line, "the ground's credit line unchanged")
+        self.assertNotIn(flanders.attribution, m["attribution"])
 
 
 if __name__ == "__main__":
@@ -641,6 +796,52 @@ class FeatureSourcesTest(unittest.TestCase):
                 self.assertNotIn("model:3dmr", credits.feature_ids(conn))
         text = (Path(__file__).resolve().parents[2] / "CREDITS.md").read_text()
         self.assertIn(f'"3D models: {credits.full_label("model:3dmr")}"', text)
+
+    def test_position_index_tracks_add_remove_and_incomplete_files(self):
+        import threedmr
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(threedmr, "enabled", return_value=True):
+            folder = Path(root, "threedmr_cache")
+            folder.mkdir()
+            p = folder / "info_56789.json"
+
+            # Reproduce a filesystem tick shared by several directory and file changes.
+            stamp = folder.stat().st_mtime_ns
+
+            def write_info(text):
+                p.write_text(text)
+                os.utime(p, ns=(stamp, stamp))
+                os.utime(folder, ns=(stamp, stamp))
+
+            def locate(path, cache, model_id):
+                return tuple(json.loads(Path(path).read_text()))
+
+            with mock.patch.object(threedmr, "_credit_position", side_effect=locate) as resolve:
+                self.assertFalse(threedmr.credited_near(39, -76, 50, root))
+                write_info("[")
+                self.assertFalse(threedmr.credited_near(39, -76, 50, root))
+                write_info("[39, -76]")
+                self.assertTrue(threedmr.credited_near(39, -76, 0, root))
+                n = resolve.call_count
+                self.assertFalse(threedmr.credited_near(41, -76, 50, root))
+                self.assertEqual(resolve.call_count, n)
+                (folder / "info_56790.json").write_text("[42, -76]")
+                os.utime(folder, ns=(stamp, stamp))
+                self.assertTrue(threedmr.credited_near(42, -76, 0, root))
+                self.assertEqual(resolve.call_count, n + 1)
+                write_info("[41, -76]")
+                self.assertFalse(threedmr.credited_near(39, -76, 0, root))
+                self.assertTrue(threedmr.credited_near(41, -76, 0, root))
+                self.assertEqual(resolve.call_count, n + 2)
+                write_info("[")
+                self.assertFalse(threedmr.credited_near(41, -76, 0, root))
+                write_info("[39, -76]")
+                self.assertTrue(threedmr.credited_near(39, -76, 0, root))
+                p.unlink()
+                os.utime(folder, ns=(stamp, stamp))
+                self.assertFalse(threedmr.credited_near(39, -76, 50, root))
+                self.assertTrue(threedmr.credited_near(42, -76, 0, root))
 
     def test_leaf_off_share_is_no_source(self):
         ids = credits.tile_sources(None, (0, 0, 1, 1), None, None, {"usgs": 5, "leafon": 5})

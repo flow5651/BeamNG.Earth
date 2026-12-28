@@ -222,5 +222,119 @@ class RevisitTest(unittest.TestCase):
         self.assertIn(revisit.format_marker("plans", plancache.plans_format()), codes)
 
 
+class FrameKeyTest(unittest.TestCase):
+    """An item built in an anchor's frame is keyed by that frame exactly (revisit.frame_parts). MeshDrive64Test l2_bad
+    in the gates (2026-11-07 to 11-26): the drive's rebase anchor, the car's spot, lands a few 1e-7 degrees from the
+    last run's; keyed by the origin rounded to 7 decimals, the far tiles kept by a run whose anchor was under 5e-8
+    degrees away came back, one height quantum off the block at random vertices."""
+
+    LAT, LON = 36.5974164, -118.2331246
+
+    def test_nearby_frames_build_other_far_tiles_and_have_other_keys(self):
+        import types
+        import numpy as np
+        import blockworker
+        import farfield as ff
+        import geodesy
+
+        class Dem:
+            def sample(self, lat, lon, zoom, progress=None):
+                return 2900 + 300 * np.sin(lat * 90) * np.cos(lon * 70)
+
+        lay = ff.Layout(64, 1024, mesh=True)
+        tile = ff.Tile(lay.exact_level, 1, 2)
+        a, b = (self.LAT + 2e-8, self.LON), (self.LAT - 2e-8, self.LON)     # (~4 mm apart, one 7-decimal value)
+        self.assertEqual(round(a[0], 7), round(b[0], 7))
+        grids = [ff.build_tile(geodesy.EnuFrame(*f), Dem(), tile, 17, 1 / 64, with_sink=True, layout=lay).grid
+                 for f in (a, b)]
+        self.assertTrue((grids[0] != grids[1]).any())       # (another frame: other quantised heights)
+        saved = blockworker._s
+        blockworker._s = types.SimpleNamespace(md=None, sea=None, airports=None)
+        try:
+            keys = [blockworker._far_key(*f, tile, 17, 1 / 64, None, True, lay) for f in (a, b)]
+        finally:
+            blockworker._s = saved
+        self.assertNotEqual(revisit.key("far", *keys[0]), revisit.key("far", *keys[1]))    # (one key before)
+
+    def test_snapped_anchors_keep_their_keys(self):
+        """The mod's anchors (geodesy.snapAnchor: 6 decimals) are keyed as with the 7-decimal rounding of before."""
+        for lat, lon in ((36.58, -118.24), (39.28, -76.56), (-33.87, 151.2), (0.0, -0.0), (84.99, 179.68)):
+            self.assertEqual(repr(revisit.frame_parts(lat, lon)), repr((round(lat, 7), round(lon, 7))))
+
+
+def _fresh_ns():
+    """A new process's namespace (tq557 D3 S7): the memo of revisit.namespace() forgotten."""
+    getattr(revisit, "_NS_MEMO", {}).clear()
+
+
+class NamespaceKeyTest(unittest.TestCase):
+    """tq557 D3 S7 (T2): with the decision archive off on a cache that never had it on, every key is the one of before
+    (goldens taken on db446ba51 with the code key and switches fixed) but for tq557 iso-F's salt (PRE_ISO: those
+    goldens, never today's); with it on, or on a cache that had it on, the keys are other ones."""
+    # db446ba51 .. e65e78b81's keys (before tq557 iso-F's salt): never one of today's
+    PRE_ISO = {
+        ("key", "cellfacts", "a", (1, 2)): "cec3c5d845c089674f86c3d40737534b254e6098",
+        ("key", "roads", 1.5, 2.5, "x"): "b45f1aef8fc9b36a1e14226988b9cb2b580e10ae",
+        ("format_key", "cellfacts", 35, "specs", ("14/1/2", "roads", "{}"), (True, False)):
+            "172f385cc4ac43c9960a49004d3c8c6d18a29612",
+        ("format_key", "plans", 7, "sig", (14, 1, 2)): "0e17b453a366199ddf29362dbfa8d0361bd5f0dd",
+    }
+    # tq557 iso-F (revisit.ISO_EPOCH 1): the archive-off keys of a cache that never had it on, salted
+    GOLDEN = {
+        ("key", "cellfacts", "a", (1, 2)): "e3c4c1a44b963402ca7c5a4d49abd3cf7a3103a0",
+        ("key", "roads", 1.5, 2.5, "x"): "022f4fff58d84ea7527be8259d42e517cfb518c6",
+        ("format_key", "cellfacts", 35, "specs", ("14/1/2", "roads", "{}"), (True, False)):
+            "173b117dab32c3a336abde1fa9ad8453ccbde2f8",
+        ("format_key", "plans", 7, "sig", (14, 1, 2)): "3ea8364dcaf2224723d6643a1f3cde6e102337ab",
+    }
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for p in (mock.patch.object(revisit, "code_key", lambda: "c0de0c0de0c0de00"),
+                  mock.patch.object(revisit, "SIM_BUMP", ""),
+                  mock.patch.object(revisit, "_switches", ["5w5w5w5w5w5w5w5w"]),
+                  mock.patch.object(revisit, "CACHE_DIR", self.dir)):
+            p.start()
+            self.addCleanup(p.stop)
+        env = {k: v for k, v in os.environ.items() if k not in ("BNGE_DECISIONS", "BNGE_DEC_NS")}
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        _fresh_ns()
+        self.addCleanup(_fresh_ns)
+
+    def keys(self):
+        return {g: getattr(revisit, g[0])(*g[1:]) for g in self.GOLDEN}
+
+    def test_namespace_off_keys_golden(self):
+        self.assertEqual(self.keys(), self.GOLDEN, "archive off, never on: the keys of before, salted (iso-F)")
+        self.assertTrue(all(self.GOLDEN[g] != self.PRE_ISO[g] for g in self.GOLDEN), "no key of before the salt")
+        os.environ["BNGE_DECISIONS"] = "on"
+        _fresh_ns()
+        on = self.keys()
+        self.assertTrue(all(on[g] != self.GOLDEN[g] for g in self.GOLDEN), "archive on: a namespace of its own")
+        os.environ["BNGE_DECISIONS"] = "off"
+        os.makedirs(os.path.join(self.dir, "decisions"))
+        _fresh_ns()
+        seen = self.keys()
+        self.assertTrue(all(seen[g] != self.GOLDEN[g] and seen[g] != on[g] for g in self.GOLDEN),
+                        "off on a cache that had it on: neither the old keys nor the on run's")
+
+    def test_exported_namespace_wins(self):
+        """earthd decides it once a run (BNGE_DEC_NS): a worker takes it, whatever its own environment says."""
+        os.environ["BNGE_DECISIONS"] = "on"
+        _fresh_ns()
+        on = revisit.namespace()
+        os.environ.pop("BNGE_DECISIONS")
+        os.environ["BNGE_DEC_NS"] = revisit.namespace_value(on)
+        _fresh_ns()
+        self.assertEqual(revisit.namespace(), on)
+        os.environ["BNGE_DEC_NS"] = revisit.namespace_value(())
+        os.environ["BNGE_DECISIONS"] = "on"
+        _fresh_ns()
+        self.assertEqual(revisit.namespace(), ())
+
+
 if __name__ == "__main__":
     unittest.main()

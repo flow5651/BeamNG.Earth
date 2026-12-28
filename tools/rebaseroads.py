@@ -22,6 +22,7 @@ import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "server"))
+import npyguard  # noqa: E402,F401  (first: numpy's AVX-512 kernels held back before anything imports numpy)
 os.environ["BNE_REVISIT"] = "off"
 
 NEAR_M = 300.0
@@ -78,6 +79,11 @@ def main():
     cache = os.path.expanduser("~/.cache/beamng-earth")
     out = tempfile.mkdtemp(prefix="rebaseroads_")
     ctx = mp.get_context("spawn")
+    import mapdata
+    # (this process prunes the map-data mirror its workers write: tq1660 design 2; the workers only signal)
+    start_pruner = getattr(mapdata, "start_pruner", None)   # (a --tree/--server-dir checkout may predate it)
+    if start_pruner is not None:
+        start_pruner(cache)
     pool = cf.ProcessPoolExecutor(args.procs, mp_context=ctx, initializer=blockworker.init,
                                   initargs=(cache, args.offline, True, True, True, True, None, 30, False, True, 0,
                                             None, True))

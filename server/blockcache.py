@@ -134,13 +134,20 @@ def prune_latest(cache_dir, days=LATEST_DAYS, now=None):
 _ENV_IGNORED = frozenset({
     "BNGE_BLOCKCACHE", "BNGE_BLOCKCACHE_MB", "BNGE_PLAN_RUN", "BNGE_ROADZ_SESSION", "BNGE_TRACEMALLOC", "BNGE_SAMPLE",
     "BNGE_STACK_DUMP_S", "BNGE_NETLOG", "BNGE_NETSTATE", "BNGE_DEM_STATS", "BNGE_FACTS_LOG", "BNGE_FARTRACE",
-    "BNGE_SERVER_CORES", "BNGE_BUDGET", "BNGE_SHED_MB", "BNGE_DUCKDB_THREADS", "BNGE_DEM_MEM_TILES",
+    "BNGE_SERVER_CORES", "BNGE_SERVER_CORE_CLASS", "BNGE_BUDGET", "BNGE_SHED_MB", "BNGE_DUCKDB_THREADS", "BNGE_DEM_MEM_TILES",
+    "BNGE_MAPDATA_MB",
     "BNGE_DEM_MIRROR_MB", "BNGE_DEM_MIRROR_ZSTD", "BNGE_PEERS", "BNGE_SHARE_PORT", "BNGE_SHARE_WAIT_S",
     "BNGE_SHARE_PREFETCH_M", "BNGE_SHARE_BPS", "BNGE_NET_MBPS", "BNGE_NET_LATENCY_MS", "BNGE_CDN_BASE",
     "BNGE_CDN_SWITCH", "BNGE_ROAD_TILE_TIMEOUT", "BNGE_SWITCH_MS", "BNGE_CATCHUP_LEND", "BNGE_VIEW_PENALTY",
     "BNGE_WARM_READ", "BNGE_RANGE_PAR_BLOCKS", "BNGE_HELPER_RADIUS_M", "BNGE_FIN_WORKER", "BNGE_PROVISIONAL_FOLLOW_S",
     "BNGE_TELEPORT_FULL", "BNGE_PROV_HERE", "BNGE_FAST_BASE_V", "BNGE_PHOTO_PNG", "BNGE_NO_BASE_PACK",
     "BNGE_CDAE_PLAIN", "BNGE_BAKE_FETCH", "BNGE_PRECACHE_LIDAR_WAIT", "BNGE_MCP_URL",
+    # (the bridge-ahead lane's kill switch, deckspans.LANE_ON: only which road tile starts first, Codex r304 P1)
+    "BNGE_BRIDGE_LANE",
+    # (where the lock and claim files are: xproc.local_locks, the switch and its decision for the workers)
+    "BNGE_LOCKS_LOCAL", "BNGE_XPROC_LOCAL", "BNGE_XPROC_ROOT",
+    # (the run's snapshot of Mapterhorn's binding and file list: which copy of the files on disk, keyed as those are)
+    "BNGE_MT_START_BINDINGS", "BNGE_MT_START_LIST",
     # (a run's shared memory names and paths, set by earthd for its workers; memory budgets and process scheduling)
     "BNGE_MEMTABLE", "BNGE_CACHE_DIR", "BNGE_SERVER_LOG", "BNGE_REPORT_URL", "BNGE_MEMWATCH", "BNGE_MEMWATCH_S",
     "BNGE_MEMATTR_S", "BNGE_MAX_RAM_GB", "BNGE_TOTAL_GB", "BNGE_LOW_FREE_GB", "BNGE_TREE", "BNGE_TREE_MB",
@@ -149,11 +156,38 @@ _ENV_IGNORED = frozenset({
     "BNGE_NETLOG_STACK", "BNGE_IMG_HOST_POOLS", "BNGE_CACHE_WALK_DELAY_S", "BNGE_SMALL_COMPACT", "BNGE_AHEAD_BATCH",
     "BNGE_PREFETCH_SPARE", "BNGE_FULL_PIN_GAME", "BNGE_PHOTO_PROCESS", "BNGE_IGN_RATE", "BNGE_CATCHUP_LEND_NORMAL",
     "BNGE_LIDAR_THREADS", "BNGE_LIDAR_CLAIMS",
+    # (which process pool runs a road job, and the pools' shape, never what the job builds: the same job and arguments
+    # in any process, and which process gets a job is timing's in every setting. No server start sets one, so a
+    # default install's keys and place notes stay 1.11.0's. tests/test_env_keys.py ENV_INVENTORY classifies every
+    # BNGE_* read, each with its reason; Codex r294-livelate)
+    "BNGE_LIVE_LATE", "BNGE_LATE_PROCS", "BNGE_ROAD_SLOTS",
     "BNGE_ROADSURF_T0",     # (the run's start for the road surface verdicts: their digests are in the keys)
     "BNGE_SIM_BUMP",        # (revisit.SIM_BUMP: in the code id, and an older generation's blocks must still be found)
     "BNGE_BLOCK_NOTE_LOG",
     "BNGE_STALE_ANY_SWITCHES",
+    # (tq384 stage 0's opt-in job trace and its run id: records only, jobtrace.py; through BNGE_SERVER_ENV too, env_key)
+    "BNGE_JOBTRACE", "BNGE_JOBTRACE_RUN",
+    # (tq408's opt-in short-retry climb, roads.SHORT_CLIMB: when a short road tile is built again, never what; through
+    # BNGE_SERVER_ENV too, env_key)
+    "BNGE_SHORT_CLIMB",
+    # (tq334's session answer ledger, demledger.ENV: "port:secret", new each start and only with a token, whose keys
+    # are per start already; which process answers a read, never what is kept, and the secret stays out of keys and
+    # note names)
+    "BNGE_DEM_LEDGER_KEY",
+    # (tq557 D3 S10: the decision archive's counters as a log line at exit; records only)
+    "BNGE_DEC_STATS",
 })
+# Keyed except at the value that keys as unset: (name, that value). BNGE_DEC_NS (tq557 D3 S7, revisit.NS_ENV) is earthd's
+# revisit namespace for its workers, set in every run: "off" (an archive-off run on a cache that never had the archive
+# on) is the keys of before D3, so it keys as unset and every archive-off player's block keys and place notes stay
+# db446ba51's; "dec:N" (archive on; BNGE_DECISIONS=on keys it too, this also follows a DEC_EPOCH) and "decseen:N"
+# (archive off on a cache that had it on, whose blocks of before D3 may stand on archive answers) keep keys of their
+# own, as the revisit keys do
+_ENV_UNSET_AT = {"BNGE_DEC_NS": "off"}
+# Scheduling-only names keyed as unset inside BNGE_SERVER_ENV as well (the launcher's server-only variables)
+_SERVER_ENV_ROUTE = frozenset({"BNGE_SHORT_CLIMB", "BNGE_MAPDATA_MB",
+                                # (xproc: where lock files go, never what is made; earthd sets the last two itself)
+                                "BNGE_LOCKS_LOCAL", "BNGE_XPROC_LOCAL", "BNGE_XPROC_ROOT"})
 
 _code = []
 _lock = threading.Lock()
@@ -192,7 +226,23 @@ def warm():
 
 
 def env_key():
-    return tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("BNGE_") and k not in _ENV_IGNORED))
+    # (BNGE_SERVER_ENV keys as its whitespace-split items without the job trace's, joined by one space, empty as unset:
+    # tracing on through the launcher's server-only variables keys as off, jobtrace.strip_server_env. Codex r366 P1 #2,
+    # r384 P1 #1)
+    import jobtrace
+    out = []
+    for k, v in os.environ.items():
+        if k.startswith("BNGE_") and k not in _ENV_IGNORED:
+            if k in _ENV_UNSET_AT and v.strip() == _ENV_UNSET_AT[k]:    # (revisit._ns_parse's reading of "off")
+                continue
+            if k == "BNGE_SERVER_ENV":
+                v = jobtrace.strip_server_env(v)
+                if v is not None:
+                    v = " ".join(t for t in v.split() if t.partition("=")[0].upper() not in _SERVER_ENV_ROUTE) or None
+                if v is None:
+                    continue
+            out.append((k, v))
+    return tuple(sorted(out))
 
 
 def _sites_signature():
@@ -331,9 +381,10 @@ class _AltDisk:
 class Build:
     """One graded block's cache handle: begin() makes it before the block is built."""
 
-    def __init__(self, cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks):
+    def __init__(self, cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks, seat=None, probe=False):
         self.cache_dir, self.dir = cache_dir, folder(cache_dir)
         self.frame, self.hm_zoom, self.cx, self.cy, self.size, self.q = frame, hm_zoom, cx, cy, size, q
+        self.seat, self.probe = seat, probe
         self.setting, self.md, self.surface, self.chunks = setting, md, surface, chunks
         self.cells = heightmap.block_chunks(cx, cy, size)
         self.scope = revisit.begin()        # (this block's own faults: revisit.scope; ended by finish)
@@ -347,7 +398,10 @@ class Build:
         parts = {"format": FORMAT, "code": _code_id(), "plans": _plans_format(), "versions": _versions(self.md),
                  "settings": self.setting, "env": env_key(),
                  "frame": (repr(float(f.lat0)), repr(float(f.lon0)), repr(float(getattr(f, "h0", 0.0)))),
-                 "dem": int(self.hm_zoom), "lattice": (float(heightmap.SQUARE), int(heightmap.CHUNK))}
+                 "dem": int(self.hm_zoom), "lattice": (float(heightmap.SQUARE), int(heightmap.CHUNK)),
+                 # (tq557 iso-F: a block holds plan output (graded ground, holes) a release before may have made from
+                 # the decision archive's answers; its chunks and the place's note too: none of them read again)
+                 "iso": revisit.ISO_EPOCH}
         if hasattr(self, "parts"):      # (the end of a build: what changed, for the log)
             self.why = [n if n != "env" else f"env {sorted(set(self.parts[n]) ^ set(v))}"
                         for n, v in parts.items() if self.parts.get(n) != v]
@@ -368,7 +422,8 @@ class Build:
                  for i, b in enumerate(boxes[:-1])]
         bpad = (surf.pad_digest(*boxes[-1]) if surf is not None else b"", tags[-1])
         self.chunk_keys = {k: _h(base, "heights", int(k[0]), int(k[1]), cpads[i]) for i, k in enumerate(ks)}
-        self.block_key = _h(base, "block", repr(float(self.cx)), repr(float(self.cy)), int(self.size), repr(float(self.q)),
+        seat_key = () if self.seat is None else (self.seat.key,)
+        self.block_key = _h(base, *seat_key, "block", repr(float(self.cx)), repr(float(self.cy)), int(self.size), repr(float(self.q)),
                             bpad, tuple(self.chunk_keys[k] for k in ks))
         return base, (tuple(cpads), bpad)
 
@@ -418,7 +473,12 @@ class Build:
         parts = {n: v for n, v in self.parts.items() if n not in ("code", "plans", "versions")}
         # (the surface's pad switches come on with a session's first pads, as the pads do: not the place's either)
         parts["settings"] = tuple(self.setting)[:9] if isinstance(self.setting, tuple) else self.setting
-        h = _h("bnge-block-latest", *sorted(parts.items()), repr(float(self.cx)), repr(float(self.cy)), int(self.size),
+        # This is a location index. A probe can read the note without building any tops.
+        # Its full seat signature is checked in stale_hit before the recorded block is served.
+        import deckseat
+        seat_format = (("deckseat", deckseat.FORMAT),) if self.seat is not None or (
+            self.probe and self.md is not None and deckseat.active()) else ()
+        h = _h("bnge-block-latest", *seat_format, *sorted(parts.items()), repr(float(self.cx)), repr(float(self.cy)), int(self.size),
                repr(float(self.q))).hex()
         if os.environ.get("BNGE_BLOCK_NOTE_LOG"):       # (debugging: what a place's note is keyed by)
             log.info("block note %s: %r", h[:12], (sorted(parts.items()), self.cx, self.cy, self.size, self.q))
@@ -429,6 +489,8 @@ class Build:
         ks = [k for _, _, k in self.cells]
         rec = {"code": self.parts["code"], "plans": self.parts["plans"], "block": self.block_key.hex(),
                "chunks": [self.chunk_keys[k].hex() for k in ks]}
+        if self.seat is not None:
+            rec["seat"] = self.seat.key
         path = self._latest_path()
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
@@ -466,6 +528,8 @@ class Build:
         rec = self.latest()
         if rec is None or rec["code"] != gen["block"] or rec["plans"] != gen["plans"]:
             return None
+        if not self.probe and rec.get("seat") != (list(self.seat.key) if self.seat is not None else None):
+            return None
         try:
             ks = [k for _, _, k in self.cells]
             chunk_keys = {k: bytes.fromhex(h) for k, h in zip(ks, rec["chunks"])}
@@ -490,6 +554,10 @@ class Build:
         u = heightmap.chunk_grid(self.cx, self.cy, self.size, chunks, disk)
         if u is None:
             return None
+        if self.seat is not None:
+            # Disk and memory chunks hold the pre-seat grid, just as on a cold build.
+            u = self.seat.apply_grid(u.copy(), heightmap.lattice_index(self.cx, self.size),
+                                     heightmap.lattice_index(self.cy, self.size), self.seat.box)
         return idx, holes, meta, u
 
     def _write(self, got, out_dir, name, ter_name, ground_at):
@@ -497,7 +565,7 @@ class Build:
         import surface as surfacemod
         q, z_base, max_height, qgrid = heightmap.write_png(os.path.join(out_dir, name), u, self.q)
         gz = heightmap.height_at(qgrid, z_base, max_height, self.cx, self.cy, *ground_at) if ground_at else None
-        info = {"cx": self.cx, "cy": self.cy, "zBase": z_base, "maxHeight": max_height, "q": q,
+        info = {"heightmap": name, "cx": self.cx, "cy": self.cy, "zBase": z_base, "maxHeight": max_height, "q": q,
                 "groundZ": None if gz is None else round(gz, 3), "minU": float(u.min()), "maxU": float(u.max())}
         if idx is not None and meta.get("surface"):
             info["layers"] = surfacemod.write_masks(idx[::-1], out_dir, name[:-4])
@@ -549,6 +617,8 @@ class Build:
 
     def _short(self, info, keep, g, ks):
         """Why the build may not be kept (None: it may)."""
+        if self.seat is not None and not getattr(self.seat, "cacheable", True):
+            return "seat build overlapped an unavailable input"
         if not self.scope.complete:
             return "something it read failed or was missing" + (f" ({self.scope.why_not()})" if revisit.SITES else "")
         if info.get("surfaceComplete") is False or info.get("roadsComplete") is False:
@@ -577,14 +647,14 @@ def _plans_format():
     return plancache.plans_format()
 
 
-def begin(cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks):
+def begin(cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks, seat=None, probe=False):
     """A Build for a graded block (cx, cy) of the anchor frame, or None (the cache off, the block off the chunk grid, no
     native kernels, its keys not to be had)."""
     if not _on() or cache_dir is None or chunks is None or heightmap.block_chunks(cx, cy, size) is None:
         return None
     try:
         fast.require(NATIVE, "terrain block cache")
-        return Build(cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks)
+        return Build(cache_dir, frame, hm_zoom, cx, cy, size, q, setting, md, surface, chunks, seat, probe)
     except Exception as e:
         log.debug("block cache: block (%s, %s) uncached: %s: %s", cx, cy, type(e).__name__, e)
         return None

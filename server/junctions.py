@@ -25,6 +25,12 @@ RADIUS = 5.0                    # m, curb return radius when the class is not li
 # by the larger road's class (street-view study of Fells Point, 2026-10-11: city corners are tight)
 RADII = {"residential": 3.0, "living_street": 3.0, "unclassified": 3.0, "service": 3.0,
          "tertiary": 4.5, "secondary": 6.0, "primary": 6.0, "trunk": 8.0}
+# sidewalks v2 (sidewalks.V2, BNE_SIDEWALK_V2): vanilla's curb returns (the second vanilla study, 2026-11-19: p50 5.5 m
+# downtown (2.5-8), 7.8 m in a suburb, 11 m in Italy; 10-30 segments a quarter turn), by the larger road's class, at
+# sidewalks.ARC_STEP_M a segment (RADIUS_TRIES still shrink one that does not fit)
+RADIUS_V2 = 6.0
+RADII_V2 = {"residential": 5.5, "living_street": 5.0, "unclassified": 6.0, "service": 3.0,
+            "tertiary": 6.5, "secondary": 7.0, "primary": 7.5, "trunk": 8.0}
 STOP_LINE = {"m": "line_white", "tl": 6.4, "p": 2, "w": 0.45}   # 1 m before the crosswalk
 STOP_GAP = 1.0
 BULB_M = 6.0                    # m a curb extension runs along the street past the corner
@@ -119,7 +125,11 @@ def find(roads, has_walk, walk_w, parking_m=0.0, has_parking=lambda spec: False,
       traffic comes in, across its whole driving width, a single lane's across all of it), curb ramps on both sidewalks
       (on a bulb: the corner piece's), the road's markings cut beyond it."""
     fast.require(266, "junctions find (one-way stop lines)")
-    from sidewalks import CURB_W
+    from sidewalks import CURB_W, V2, ARC_STEP_M
+    v2 = V2 and not pavement                # (the curbless corners keep their radii and steps: roadcorners.py)
+    if v2:
+        fast.require(570, "junctions_find")
+    radii, radius = (RADII_V2, RADIUS_V2) if v2 else (RADII, RADIUS)
     n = len(roads)
     if n == 0:
         return [], {}, [], {}, {}, set()
@@ -158,7 +168,7 @@ def find(roads, has_walk, walk_w, parking_m=0.0, has_parking=lambda spec: False,
                     f = street.side(side)
                     sides.append((1, 0.0, None, None) if f is None or f.setback else
                                  (2, float(f.width), (f.width, f.surface), f))
-            got = per[id(sp)] = (float(sp.width), float(RADII.get(sp.cls, RADIUS)),
+            got = per[id(sp)] = (float(sp.width), float(radii.get(sp.cls, radius)),
                                  float("nan") if w is None else float(w), fl, sides)
         width[i], rad[i], walk[i], flags[i], sides = got
         for s, (state, fw, key, f) in enumerate(sides):
@@ -169,16 +179,35 @@ def find(roads, has_walk, walk_w, parking_m=0.0, has_parking=lambda spec: False,
     out = fast._ef.junctions_find(
         allp, off, fids, np.array([rank[f] for f in fids], np.int64), width, rad, walk, flags, fw_state, fw_width,
         fw_rank, walks, None if walk_w is None else float(walk_w), float(parking_m), bool(pavement),
-        None if pavement_bounds is None else tuple(float(v) for v in pavement_bounds), _consts(float(CURB_W)),
-        [float(v) for v in RADIUS_TRIES], float(CROSSWALK["w"]), float(STOP_LINE["w"]), bool(left_hand))
+        None if pavement_bounds is None else tuple(float(v) for v in pavement_bounds),
+        _consts(float(CURB_W)) + ([float(ARC_STEP_M)] if v2 else []),
+        [float(v) for v in RADIUS_TRIES], float(CROSSWALK["w"]), float(STOP_LINE["w"]), bool(left_hand), separate_crossings=v2)
     return tuple(out)
+
+
+def _pair_arrays(pairs):
+    """[(X, u, ...)] as Xs (m, 2), us (m, 2), lefts (m, 2) = _left of each u, in the pairs' order."""
+    Xs = np.stack([np.asarray(p[0], np.float64) for p in pairs])
+    us = np.stack([np.asarray(p[1], np.float64) for p in pairs])
+    return Xs, us, np.stack([_left(u) for u in us])
+
+
+def _dot2(dx, dy, vs):
+    """dx, dy (..., m) against vs (m, 2) -> (..., m): sum_k rel[..., k] * vs[:, k] with each product rounded once
+    and the k = 0, 1 sum left to right - bit for bit dnp.matmul(rel, u) per cut (dmmatmul.rs: k <= 8 sums left to
+    right, never fused), in one pass instead of one kernel call and one temporary set a cut."""
+    return dx * vs[:, 0] + dy * vs[:, 1]
 
 
 def apply_cuts(line, cuts, near=40.0):
     """A sidewalk centreline (k, 3) with the parts before its junction cuts removed: points within
     `near` m of a node X along branch u with (p - X) . u < t go, and the line is closed at exactly t
     (a cross-section square to the road). Returns the remaining pieces [(pts, (start_cut, end_cut))]
-    (whether each end is a junction cut). Pure."""
+    (whether each end is a junction cut). Pure.
+
+    The cuts are evaluated all at once (one (samples, cuts) pass, then the runs read off the keep mask); a city
+    block's sidewalk carries ~28 of them and the per-cut loop was a third of a dense tile's build. The results
+    are bit for bit the per-cut loop's (tests/test_roadcorners.py pins them)."""
     pts = np.asarray(line, np.float64)
     if not cuts or len(pts) < 2:
         return [(pts, (False, False))]
@@ -188,63 +217,101 @@ def apply_cuts(line, cuts, near=40.0):
     if s[-1] <= 0:
         return []
     t = np.linspace(0.0, s[-1], max(2, int(s[-1] / 0.5) + 1))
-    d = np.stack([np.interp(t, s, pts[:, c]) for c in range(pts.shape[1])], axis=1)
-    keep = np.ones(len(d), bool)
-    alongs = []
-    for X, u, tc in cuts:
-        rel = d[:, :2] - X
-        along = dnp.matmul(rel, u)
-        lateral = np.abs(dnp.matmul(rel, _left(u)))
-        inside = (along < tc) & (along > -1.0) & (lateral < near)
-        keep &= ~inside
-        alongs.append((along - tc, inside))
-
-    def exact(k_out, k_in):
-        """The point between a removed sample and a kept one where its cut's cross-section lies."""
-        for f, inside in alongs:
-            if inside[k_out] and not inside[k_in] and f[k_in] != f[k_out]:
-                # (between the two samples: where the line leaves the cut by its side or behind the node rather than
-                # across t, both f are of one sign, and the line ran on 3 km past its tile, 2026-10-28)
-                w = min(1.0, max(0.0, f[k_in] / (f[k_in] - f[k_out])))
-                return d[k_in] + w * (d[k_out] - d[k_in])
-        return d[k_in]
-    out, start = [], None
-    for k in range(len(d) + 1):
-        if k < len(d) and keep[k]:
-            if start is None:
-                start = k
-        elif start is not None:
-            run = d[start:k].copy()
-            cut0 = start > 0
-            cut1 = k < len(d)
-            if cut0:
-                run[0] = exact(start - 1, start)
-            if cut1:
-                run[-1] = exact(k, k - 1)
-            if len(run) >= 2:
-                out.append((run, (cut0, cut1)))
-            start = None
+    d = np.stack([dnp.interp(t, s, pts[:, c]) for c in range(pts.shape[1])], axis=1)
+    n = len(d)
+    Xs, us, lefts = _pair_arrays(cuts)
+    tcs = np.asarray([c[2] for c in cuts], np.float64)
+    m = len(cuts)
+    # every cut's inside mask in one pass, in sample blocks so a long line times many cuts stays bounded
+    keep = np.ones(n, bool)
+    block = max(1024, min(n, 2_000_000 // m))
+    for b0 in range(0, n, block):
+        sl = slice(b0, b0 + block)
+        dx = d[sl, 0:1] - Xs[:, 0]
+        dy = d[sl, 1:2] - Xs[:, 1]
+        along = _dot2(dx, dy, us)
+        lateral = _dot2(dx, dy, lefts)
+        np.abs(lateral, out=lateral)
+        inside = (along < tcs) & (along > -1.0)
+        inside &= lateral < near
+        keep[sl] = ~inside.any(axis=1)
+    # the kept runs: the boundaries of keep, padded with False at both ends
+    kp = np.concatenate(([False], keep, [False]))
+    ch = np.flatnonzero(kp[1:] != kp[:-1])
+    runs = []
+    ko_all, ki_all, at = [], [], []     # per run end cut by a sample boundary: (k_out, k_in), where the exact point goes
+    for i in range(0, len(ch), 2):
+        start, end = int(ch[i]), int(ch[i + 1])
+        cut0, cut1 = start > 0, end < n
+        if cut0:
+            ko_all.append(start - 1); ki_all.append(start); at.append((len(runs), 0))
+        if cut1:
+            ko_all.append(end); ki_all.append(end - 1); at.append((len(runs), 1))
+        runs.append([d[start:end].copy(), cut0, cut1])
+    # the exact end of each cut run, all boundaries at once: the first cut in order whose inside mask differs
+    # across the boundary (the per-cut loop's exact()); between the two samples, where the line leaves the cut
+    # by its side or behind the node rather than across t, both f are of one sign (a line that ran on 3 km past
+    # its tile, 2026-10-28)
+    if ko_all:
+        ko, ki = np.asarray(ko_all), np.asarray(ki_all)
+        B = len(ko)
+        dx = np.stack((d[ko, 0:1] - Xs[:, 0], d[ki, 0:1] - Xs[:, 0]), axis=0)   # (2, B, m)
+        dy = np.stack((d[ko, 1:2] - Xs[:, 1], d[ki, 1:2] - Xs[:, 1]), axis=0)
+        along = _dot2(dx, dy, us)
+        lateral = _dot2(dx, dy, lefts)
+        np.abs(lateral, out=lateral)
+        inside = (along < tcs) & (along > -1.0)
+        inside &= lateral < near
+        f = along - tcs
+        cond = inside[0] & ~inside[1] & (f[1] != f[0])
+        has = cond.any(axis=1)
+        j = np.argmax(cond, axis=1)              # the first cut in order, as the loop took it
+        denom = f[1] - f[0]
+        w = f[1] / np.where(denom != 0.0, denom, 1.0)
+        ws = w[np.arange(B), j]
+        ws = np.where(ws > 0.0, ws, 0.0)         # max(0.0, w) as the loop's built-in: -0.0 and NaN give +0.0 on every CPU
+        ws = np.where(ws < 1.0, ws, 1.0)         # min(1.0, w) likewise (np.maximum/np.minimum differ on a zero tie between x86 and ARM)
+        w = np.where(has, ws, 0.0)
+        pt = d[ki] + w[:, None] * (d[ko] - d[ki])
+        pt = np.where(has[:, None], pt, d[ki])   # no cut gives an exact point: the kept sample itself, as the loop (w = 0 would turn -0.0 into +0.0)
+        for b, (ri, which) in enumerate(at):
+            if which == 0:
+                runs[ri][0][0] = pt[b]
+            else:
+                runs[ri][0][-1] = pt[b]
+    out = []
+    for run, cut0, cut1 in runs:
+        if len(run) >= 2:
+            out.append((run, (cut0, cut1)))
     return out
 
 
 def ramp_ranges(run, ramps):
-    """Arc-length ranges [(s0, s1)] along a sidewalk run (k, >=2) of its curb ramps. Pure."""
+    """Arc-length ranges [(s0, s1)] along a sidewalk run (k, >=2) of its curb ramps. Pure.
+
+    The ramps' along / lateral distances are evaluated all at once (one (run, ramps) pass; a run carries ~15 of
+    them in a city block), bit for bit the per-ramp loop's."""
     if not ramps:
         return []
     seg = dnp.hypot(*np.diff(run[:, :2], axis=0).T)
     s = np.concatenate(([0.0], np.cumsum(seg)))
+    Xs, us, lefts = _pair_arrays(ramps)
+    dx = run[:, 0:1] - Xs[:, 0]
+    dy = run[:, 1:2] - Xs[:, 1]
+    along = _dot2(dx, dy, us)                     # (k, r)
+    lateral = _dot2(dx, dy, lefts)
+    np.abs(lateral, out=lateral)
     out = []
-    for X, u, t0, t1 in ramps:
-        along = dnp.matmul(run[:, :2] - X, u)
-        lateral = np.abs(dnp.matmul(run[:, :2] - X, _left(u)))
-        m = (lateral < 40.0)
+    for i, (_X, _u, t0, t1) in enumerate(ramps):
+        m = lateral[:, i] < 40.0
         if not m.any():
             continue
-        a = np.interp(t0, along[m], s[m]) if np.all(np.diff(along[m]) > 0) else None
-        b = np.interp(t1, along[m], s[m]) if np.all(np.diff(along[m]) > 0) else None
-        if a is None and np.all(np.diff(along[m]) < 0):
-            a = np.interp(t0, along[m][::-1], s[m][::-1])
-            b = np.interp(t1, along[m][::-1], s[m][::-1])
+        am = along[m, i]
+        a = dnp.interp(t0, am, s[m]) if np.all(np.diff(am) > 0) else None
+        b = dnp.interp(t1, am, s[m]) if np.all(np.diff(am) > 0) else None
+        if a is None and np.all(np.diff(am) < 0):
+            a = dnp.interp(t0, am[::-1], s[m][::-1])
+            b = dnp.interp(t1, am[::-1], s[m][::-1])
         if a is None or b is None:
             continue
         lo, hi = min(a, b), max(a, b)

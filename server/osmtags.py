@@ -15,13 +15,15 @@ replaced source way IDs. The tag values are parsed in the query
 The file is rewritten in place: a version is pinned by its ETag (the cache directory; every range request carries
 If-Match, rangeread.Changed when it moved on), and the next version is taken on the next start (version()).
 
-A layer of its own is not needed: mapdata joins the tags into the roads layer when it builds a cell (all processes
-read the same cell file, so a road's lanes and width agree everywhere). Unreachable: the cell keeps no tags and the
-roads use their width guesses (roads.carriageway), as before.
+A layer of its own is not needed: mapdata joins the tags into the roads layer when it decodes a cell (MapData._osm_join,
+since roads 10; the cell file is Overture's alone), from the server run's one build of the weekly tag shards
+(osmtagshards.py, pagesdata's session), so a road's lanes and width agree in every cell and process of a run, and that
+build is in every key made of them (MapData.versions() "osmtags"). This file is read when the run has no shard build
+(the decode is then keyed "layercake"), or stands in for a shard that could not be read (a stand-in: nothing kept is
+made of it). Unreachable: no tags, the roads use their width guesses (roads.carriageway), as before.
 """
 import json
 import logging
-import math
 import os
 import zipfile
 import re
@@ -29,7 +31,6 @@ import threading
 import time
 
 import numpy as np
-import dmath
 import dnp
 
 import netfetch
@@ -59,6 +60,8 @@ COLUMNS = {
     "osm_surface": "surface",
     "osm_oneway": "oneway",
     "osm_layer": "TRY_CAST(layer AS INTEGER)",
+    # a bridge's kind (bridge=covered, movable, boardwalk...: footbridges.parts' light span only on a plain "yes")
+    "osm_bridge": "bridge",
     # for the segments Overture took from a relation (no way id: Samara's Novo-Sadovaya, "r3851280@53", drawn 10 m wide
     # instead of its 6 lanes, the user 2026-10-24): the way of the same name around them (join)
     "name": "name",
@@ -70,16 +73,26 @@ COLUMNS = {
     "lane_hw": "CASE WHEN highway IN ('motorway', 'trunk', 'motorway_link', 'trunk_link') THEN highway END",
     "bx0": "bbox.xmin", "by0": "bbox.ymin", "bx1": "bbox.xmax", "by1": "bbox.ymax",
 }
-TEXT_COLUMNS = {"sidewalk", "lit", "smoothness", "osm_surface", "osm_oneway", "name", "osm_highway", "lane_hw"}
+TEXT_COLUMNS = {"sidewalk", "lit", "smoothness", "osm_surface", "osm_oneway", "name", "osm_highway", "lane_hw",
+                "osm_bridge"}
 INT_COLUMNS = {"lanes", "osm_layer"}
 GROUPS_FILE = overture.GROUPS_FILE     # the version's parsed row groups (OsmTags._groups)
 TABLE_DIR = "rg"        # a row group's decoded ways (OsmTags._table), in the version's folder
 TABLE_MEM = 6           # decoded row groups kept in memory (~6 MB each; a place's cells share 3-5)
 EXACT32 = {"bx0", "by0", "bx1", "by1", "lanes", "osm_layer"}   # float32 (the file's bbox; small integers)
 TABLE_WAIT_S = 60.0     # a row group another process decodes is waited for this long
-USED = {"id", "bbox", "lanes", "width", "maxspeed", "sidewalk", "lit", "smoothness", "surface", "oneway", "layer", "name"}
+USED = {"id", "bbox", "lanes", "width", "maxspeed", "sidewalk", "lit", "smoothness", "surface", "oneway", "layer", "name",
+        "bridge"}
+# the tags that make a way a row (the query's filter): USED but its box, id and bridge=*, read only on a way kept for another
+# tag. A bridge-only way kept as a row skipped the same-named way's tags in the join (osmjoin: its id found), changing
+# the roads' width and surface where facts and plans are kept by format (the Layercake path's constant "layercake";
+# Codex r2 on #1605): the rows are those from before the bridge column
+ROW_TAGS = tuple(sorted(USED - {"id", "bbox", "bridge"}))
 FLOATS = ("lanes", "width", "maxspeed", "osm_layer")
-TEXTS = ("sidewalk", "lit", "smoothness", "osm_surface", "osm_oneway", "osm_highway")
+TEXTS = ("sidewalk", "lit", "smoothness", "osm_surface", "osm_oneway", "osm_highway", "osm_bridge")
+# text columns a published tag shard build may lack (built before them: osmtagshards.schema_ok takes it; cell_rows reads
+# them as NULL there): osm_bridge (#1605), until the next weekly build has it
+OPTIONAL_TEXT = ("osm_bridge",)
 GEOMETRY_MARGIN_M = 6.0    # m round a tagged highway's bbox a replaced way's line may reach (roadlanes.join's 6 m)
 UNBUILT = ("construction", "proposed")      # osm_highway's values: not drawn (roads.unbuilt)
 NAME_MATCH_M = 25.0     # m a segment's middle may lie outside the bbox of the same-named way it takes the tags of
@@ -117,42 +130,13 @@ class OsmTags:
         with self._lock:
             if self._remote is not None and time.time() - self._checked < VERSION_TTL_S:
                 return self._remote
-            pin = os.path.join(self.raw_dir, self.DIR, "pinned")
-            etag = size = None
-            try:
-                with open(pin) as f:
-                    etag, size, when = f.read().split("\n")[:3]
-                    size, when = int(size), float(when)
-                if time.time() - when > VERSION_TTL_S:
-                    etag = None
-            except (OSError, ValueError):
-                etag = None
-            if etag is None:
-                down = os.path.join(self.raw_dir, self.DIR, "unreachable")
-                try:
-                    recent = time.time() - os.path.getmtime(down) < RETRY_S
-                except OSError:
-                    recent = False
-                if recent:
-                    raise rangeread.RangeError(f"{self.url}: unreachable at the last try")
-                try:
-                    r = self.fetcher.get(self.url, kind=kind, headers={"Range": "bytes=0-15"})
-                    etag = r.headers.get("etag", "").strip()
-                    m = rangeread.CONTENT_RANGE.match(r.headers.get("content-range", ""))
-                    if not etag or not m or m.group(3) == "*":
-                        raise rangeread.RangeError(f"{self.url}: no ETag or size")
-                except Exception:
-                    os.makedirs(os.path.dirname(down), exist_ok=True)
-                    open(down, "w").close()
-                    raise
-                size = int(m.group(3))
-                os.makedirs(os.path.dirname(pin), exist_ok=True)
-                with open(pin + ".tmp", "w") as f:
-                    f.write(f"{etag}\n{size}\n{time.time()}\n")
-                os.replace(pin + ".tmp", pin)
+            # (a pin past VERSION_TTL_S stays in use when the server cannot be asked: stale-if-error)
+            etag, size, fresh_for = rangeread.pinned_version(
+                self.fetcher, self.url, os.path.join(self.raw_dir, self.DIR), kind, VERSION_TTL_S, RETRY_S,
+                f"{self.DIR}: {self.url}")
             d = os.path.join(self.raw_dir, self.DIR, re.sub(r"[^A-Za-z0-9]+", "_", etag).strip("_"))
             self._remote = (etag, rangeread.RemoteFile([self.url], size, d, self.fetcher, if_match=etag))
-            self._checked = time.time()
+            self._checked = time.time() - VERSION_TTL_S + fresh_for     # (asked again after fresh_for)
             return self._remote
 
     def _forget(self):
@@ -268,7 +252,7 @@ class OsmTags:
         def load():
             try:
                 with np.load(path, allow_pickle=False) as f:
-                    if "lane_hw_ok" not in f.files or "bus" not in f.files:  # (decoded before busways: decoded again)
+                    if "osm_bridge_ok" not in f.files or "bus" not in f.files:  # (decoded before busways: decoded again)
                         return None
                     return {c: f[c] for c in f.files}
             except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):    # (damaged: decoded again)
@@ -316,7 +300,7 @@ class OsmTags:
         # only the ways with a tag the roads use (and the raceways and busways): join() treats a way without one as
         # one not here, and building a dict per way of every highway in the cell was most of this thread's CPU
         # (osmtags, 14 CPU-s of a Deck's teleport, 2026-10-23)
-        some = " OR ".join([f"{c} IS NOT NULL" for c in sorted(USED - {"id", "bbox"})]
+        some = " OR ".join([f"{c} IS NOT NULL" for c in ROW_TAGS]
                            + [f"highway IN ({', '.join(repr(v) for v in UNBUILT)})"])
         got = con.execute(f"""SELECT id, highway = 'raceway', highway = 'busway', file_row_number, {cols}
             FROM read_parquet({uri}, file_row_number = true)
@@ -459,20 +443,25 @@ _ROW_VAL = 4
 
 
 def _rows(t, idx):
-    """Rows idx of a decoded row group (OsmTags._table) as (id, raceway, busway, file row, COLUMNS' values)."""
-    names = list(COLUMNS)
-    out = []
-    for i in idx:
-        vals = []
-        for c in names:
-            if c in TEXT_COLUMNS:
-                o = t[c + "_off"]
-                vals.append(t[c][o[i]:o[i + 1]].tobytes().decode("utf-8") if t[c + "_ok"][i] else None)
-            else:
-                v = float(t[c][i])
-                vals.append(None if v != v else (int(v) if c in INT_COLUMNS else v))
-        out.append((int(t["id"][i]), bool(t["race"][i]), bool(t["bus"][i]), int(t["frn"][i]), *vals))
-    return out
+    """Rows idx of a decoded row group (OsmTags._table) as (id, raceway, busway, file row, COLUMNS' values)
+    (earthfast osmrows::osm_rows). Input contract (R2a): t an exact dict of OsmTags._decode's arrays (int64 id / frn,
+    bool race / bus, a text column's uint8 bytes with int32 / int64 offsets and bool NULL flags, float32 / float64
+    numbers), idx an int64 array; anything else TypeError."""
+    import fast
+    fast.require(453, "osm_rows")
+    if not isinstance(idx, np.ndarray):
+        if type(idx) not in (list, tuple) or any(type(i) is not int for i in idx):
+            raise TypeError("osmtags._rows: idx is an int64 array or a list / tuple of ints (the contract)")
+        idx = np.array(idx, np.int64)
+    return fast._ef.osm_rows(t, idx, list(COLUMNS),
+                             sorted(TEXT_COLUMNS), sorted(INT_COLUMNS))
+
+
+def _tags_of(rows):
+    """{way id: {column: value}} of rows (_rows' tuples), the None values left out (earthfast osmrows::osm_tags)."""
+    import fast
+    fast.require(453, "osm_tags")
+    return fast._ef.osm_tags(rows if type(rows) is list else list(rows), list(COLUMNS))
 
 
 def cell_rows(t, bounds):
@@ -481,6 +470,12 @@ def cell_rows(t, bounds):
     ends on the cell's edge)."""
     if t is None or not len(t["id"]):
         return []
+    gone = [c for c in OPTIONAL_TEXT if c + "_ok" not in t]
+    if gone:                            # (a shard build from before the column: NULL in every row)
+        n = len(t["id"])
+        t = dict(t)
+        for c in gone:
+            t[c + "_ok"], t[c + "_off"], t[c] = np.zeros(n, bool), np.zeros(n + 1, np.int32), np.zeros(0, np.uint8)
     lon0, lat0, lon1, lat1 = bounds
     b = np.float32
     m = np.flatnonzero((t["bx0"].astype(b) <= b(lon1)) & (t["bx1"].astype(b) >= b(lon0))
@@ -492,8 +487,7 @@ def tags_and_ways(rows, extra, inside, lines):
     """OsmTags.cell's answer from the cell's rows (cell_rows), the file rows of its raceways and busways (extra), of the
     raceways inside each raceway that may be a facility's outline (inside: {file row: [file rows]}) and the raceway /
     busway lines {file row: {RACEWAY_COLUMNS..., "coords"}}: ({way id: tags}, [the drawn raceways and busways])."""
-    names = list(COLUMNS)
-    tags = {int(r[0]): {k: v for k, v in zip(names, r[_ROW_VAL:]) if v is not None} for r in rows}
+    tags = _tags_of(rows)
     outlines = {f for f, ins in inside.items() if f in lines
                 and is_outline(lines[f]["coords"], [lines[g]["coords"] for g in ins if g in lines])}
     if outlines:
@@ -631,71 +625,22 @@ def _linestring(wkb):
     return np.frombuffer(wkb, dtype=end + "f8", count=2 * n, offset=9).reshape(n, 2).astype(np.float64)
 
 
-def _named_way(feats, i, by_name):
-    """The OSM way id of the same-named way (by_name: name -> [(way id, lon0, lat0, lon1, lat1)]) whose bbox, grown by
-    NAME_MATCH_M, holds feature i's middle vertex: the smallest such, else None."""
-    names = feats.attrs.get("name")
-    cands = by_name.get(str(names[i])) if names is not None else None
-    if not cands:
-        return None
-    a = feats.coord_off[feats.ring_off[feats.part_off[i]]]
-    b = feats.coord_off[feats.ring_off[feats.part_off[i + 1]]]
-    if b <= a:
-        return None
-    lon, lat = (float(v) for v in feats.lonlat[(a + b - 1) // 2][:2])
-    my = NAME_MATCH_M / 111320.0
-    mx = my / max(dmath.cos(math.radians(lat)), 0.1)
-    best = None
-    for w, x0, y0, x1, y1 in cands:
-        if x0 - mx <= lon <= x1 + mx and y0 - my <= lat <= y1 + my:
-            area = (x1 - x0) * (y1 - y0)
-            if best is None or area < best[0]:
-                best = (area, w)
-    return best[1] if best else None
-
-
 def join(feats, tags, geometry=None):
     """The tags of each road feature (its source record's way id) as attrs columns: floats (NaN where unknown) for
     FLOATS, text ('' where unknown) for TEXTS. feats: an Overture roads Features (attrs src_record). A segment without a
     known way (from a relation) takes the tags of the same-named way around it (_named_way), but its oneway: that way may
-    be one carriageway of the road the segment draws."""
+    be one carriageway of the road the segment draws. A way without a lane count takes the count of the same-named way
+    around it going the same way (one-way or not): OpenStreetMap's lanes ahead of the class's width (Portland's
+    arterials carry lanes on some of their ways only, the rest were drawn at the class's guess, the user 2026-10-27).
+    earthfast osmjoin::osm_join; roadlanes.join after it. Input contract (R2a): feats.attrs an exact dict whose
+    src_record / name / class columns are of the contract, tags osm_tags' exact dict of int way ids -> exact dicts,
+    int64 offsets and a float64 (k, 2) lonlat; anything else TypeError."""
+    import fast
     import mapgeom as mg
     import roadlanes
-    recs = feats.attrs.get("src_record")
-    n = len(feats)
-    ids = [way_id(str(recs[i])) if recs is not None else None for i in range(n)]
-    by_name = {}
-    for w, t in tags.items():
-        if t.get("name") and all(k in t for k in ("bx0", "by0", "bx1", "by1")):
-            by_name.setdefault(str(t["name"]), []).append((w, t["bx0"], t["by0"], t["bx1"], t["by1"]))
-    named = [w if w in tags else _named_way(feats, i, by_name) for i, w in enumerate(ids)]
-    for c in FLOATS:
-        if c == "lanes":
-            classes = feats.attrs.get("class", [""] * n)
-            src = [ids[i] if classes[i] in roadlanes.HIGHWAYS else w for i, w in enumerate(named)]
-            feats.attrs["osm_lanes"] = np.array([roadlanes.count(tags.get(w, {}).get(c)) or np.nan for w in src])
-            continue
-        feats.attrs["osm_" + c if not c.startswith("osm_") else c] = np.array(
-            [float(tags.get(w, {}).get(c, np.nan)) if w is not None else np.nan for w in named], np.float64)
-    for c in TEXTS:
-        src = ids if c == "osm_oneway" else named
-        feats.attrs[c if c.startswith("osm_") else "osm_" + c] = mg.text_column(
-            [str(tags.get(w, {}).get(c, "")) if w is not None else "" for w in src])
-    # A way without a lane count takes the count of the same-named way around it going the same way (one-way or
-    # not): OpenStreetMap's lanes ahead of the class's width (Portland's arterials carry lanes on some of their ways
-    # only, the rest were drawn at the class's guess, the user 2026-10-27).
-    lanes, ows = feats.attrs["osm_lanes"], feats.attrs["osm_oneway"]
-    names = feats.attrs.get("name")
-    sense = {}
-    for w, t in tags.items():
-        if "lanes" in t and t.get("name") and all(k in t for k in ("bx0", "by0", "bx1", "by1")):
-            key = (str(t["name"]), str(t.get("osm_oneway", "")) in ONEWAY_YES)
-            sense.setdefault(key, []).append((w, t["bx0"], t["by0"], t["bx1"], t["by1"]))
-    for i in range(n if sense and names is not None else 0):
-        if np.isnan(lanes[i]) and classes[i] not in roadlanes.HIGHWAYS:
-            nm = str(names[i])
-            w = _named_way(feats, i, {nm: sense.get((nm, str(ows[i]) in ONEWAY_YES), [])})
-            if w is not None:
-                lanes[i] = roadlanes.count(tags[w]["lanes"]) or np.nan
+    fast.require(455, "osm_join")
+    ids = fast._ef.osm_join(feats.attrs, tags, len(feats), feats.part_off, feats.ring_off, feats.coord_off,
+                            feats.lonlat, list(FLOATS), list(TEXTS), sorted(roadlanes.HIGHWAYS), list(ONEWAY_YES),
+                            way_id, mg.text_column)
     roadlanes.join(feats, tags, ids, geometry)
     return feats

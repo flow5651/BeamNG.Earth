@@ -7,9 +7,11 @@ them to whoever asks, from its store or from .bnge packs its host put there; a h
 plans the cells near the players into the same store. This module is a player's app's side, the Hub in the main
 process:
 
-  - hello: the plans' expect (formats, frames, signature, map data versions: PlanCache._bake_expect) and its code;
+  - hello: the plans' expect (formats, frames, signature, map data versions: PlanCache._bake_expect) and its code
+    (plans_code: the expect's with the sharing epoch);
   - upload: every cell's plans the road processes keep (PlanCache.store persist) while sharing is on: they note it
-    in <cache>/share/out (note_built), the hub sends the plans to the plugin (target S);
+    in their namespace's queue, <cache>/share/out or out-decseen-<epoch> (note_built, out_dir), the hub sends the
+    plans to the plugin (target S);
   - prefetch: the cells around and ahead of the player that are not here yet, asked for (want), answered with the
     item or a miss (asked again later: the helper or another player may make it meanwhile);
   - an item that comes in is checked (the key one we asked for, our signature, an npz without pickles, a size cap) and
@@ -76,9 +78,46 @@ def expect_code(expect):
     return hashlib.sha1(json.dumps(expect, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def plans_code(expect):
+    """The plans' sharing code (16 hex) a hub says in its hello and asks and uploads under, and the helper stores under:
+    the expect's and the sharing epoch's (revisit.DEC_EPOCH). tq557 iso-D (Codex r6 P1-1): the plugin keeps uploads
+    across sessions and serves an item by the code and key only, so plans a release before the isolation boundary
+    uploaded (possibly made from the decision archive's facts, under the bare expect_code: db446ba51, fc0e80793) are
+    never asked for nor kept here, and a later epoch leaves this one's behind. The expect itself is unchanged (the
+    plugin matches its packs' meta by it): the plugin needs no change. Players of a release before this one have
+    another code: their plans and ours are never mixed (as with any expect change)."""
+    import revisit
+    # (tq557 iso-F: and the salt's: a release before uploaded plans made under the ordinary keys from the archive's
+    # answers (v1.11.4-beta on); sharing restarts with this release, a helper of a release before shares with none)
+    return hashlib.sha1(json.dumps({"expect": expect, "share_epoch": revisit.DEC_EPOCH, "iso": revisit.ISO_EPOCH},
+                                   sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def out_dir(cache_dir, ns):
+    """The upload queue (the road processes' markers, note_built; the hub's upload_built) of a session in revisit
+    namespace ns: <cache>/share/out for (); out-decseen-<epoch> for a decseen one (archive off on a cache that had it
+    on: its own plans, planned here, shared as a () session's; its own queue, tq557 iso-D, Codex r6 P2-2: a () marker
+    names plans a decseen session cannot find, and the () session after it sends them; a decseen marker is consumed
+    only by a decseen session of its epoch, against its own plan keys); None for an archive-on session (never sends:
+    its plans are made from the archive's facts, tq557 D3 S7)."""
+    ns = tuple(ns or ())
+    if ns == ():
+        return os.path.join(cache_dir, SUBDIR, "out")
+    if len(ns) == 2 and ns[0] == "decseen":
+        return os.path.join(cache_dir, SUBDIR, f"out-decseen-{int(ns[1])}")
+    return None
+
+
 def item_id(code, key):
     """An item's id: its file name in the plugin's store."""
     return hashlib.sha1(f"{code}|{key}".encode()).hexdigest()
+
+
+def share_weight():
+    """This machine's capacity for its group (the plugin's owner choice): its CPU threads, half on the small profile.
+    (Moved from compute sharing v1's peerwork.py, 2026-11-16: the same number.)"""
+    import budget
+    return round((os.cpu_count() or 4) * (0.5 if budget.small_machine() else 1.0), 1)
 
 
 def share_code(parts):
@@ -102,18 +141,28 @@ def owner(members, key):
 
 
 # --- the road processes' side -------------------------------------------------------------------------------------
+def shares_plans():
+    """May this server share plans at all? Not in an endpoint session (revisit.endpoint_session): its heights have no
+    verified release a peer could share, and its per-start token makes every player's plans code its own (round 2
+    #16), so it neither says hello nor marks plans for upload."""
+    import revisit
+    return not revisit.endpoint_session()
+
+
 def active(cache_dir):
-    """Is a BeamMP session sharing (the hub's <cache>/share/active)?"""
-    return bool(cache_dir) and os.path.exists(os.path.join(cache_dir, SUBDIR, "active"))
+    """Is a BeamMP session sharing (the hub's <cache>/share/active)? Never in an endpoint session (shares_plans)."""
+    return bool(cache_dir) and shares_plans() and os.path.exists(os.path.join(cache_dir, SUBDIR, "active"))
 
 
-def note_built(cache_dir, signature, cell):
-    """A road process kept cell (z, x, y)'s complete plans (PlanCache.store persist): the hub sends them, while a session
-    shares. Never raises."""
+def note_built(cache_dir, signature, cell, ns=()):
+    """A road process kept cell (z, x, y)'s complete plans (PlanCache.store persist) in revisit namespace ns: the hub
+    sends them, while a session shares (noted in ns's queue, out_dir; none for an archive-on session). Never raises."""
     if not active(cache_dir):
         return
     try:
-        d = os.path.join(cache_dir, SUBDIR, "out")
+        d = out_dir(cache_dir, ns)
+        if d is None:
+            return
         os.makedirs(d, exist_ok=True)
         z, x, y = (int(v) for v in cell)
         open(os.path.join(d, f"plans_{signature}_{z}_{x}_{y}"), "w").close()
@@ -171,7 +220,17 @@ def valid_plans(data):
         return False
 
 
+def local_only(cell):
+    """Are cell's plans, here, made with data that stays on this computer (Hong Kong's measured heights or terrain,
+    Switzerland's cut cells: plancache keys them apart)? They are neither shared nor taken from another player, whose
+    plans of the cell are made without it (sharehelper: those sources off) and would be kept under the tagged key.
+    (Germany's measured decks are in the map data's versions, which the share's key holds.)"""
+    import roadz
+    return bool(roadz.hk_cell(cell) or roadz.tlm_tags(cell))
+
+
 # --- the main process's side --------------------------------------------------------------------------------------
+
 class Hub:
     """A player's app's side of sharing, in the main process. send(msg): to the mod (Connection.send). store: a
     plancache.PlanCache whose persist is set (signature, frames, map data versions: has / _kept / _revisit_key / its
@@ -233,14 +292,17 @@ class Hub:
         return wait
 
     def hello(self):
-        """Our expect and its code to the plugin (again when the expect changed: the map data's versions came)."""
+        """Our expect and its code to the plugin (again when the expect changed: the map data's versions came). None in
+        an endpoint session (shares_plans): no plans shared, none asked for."""
+        if not shares_plans():
+            return False
         pc = self.store()
         if pc is None or pc.persist is None:
             return False
         expect = pc._bake_expect()
         if any(v is None for v in (expect.get("versions") or {}).values() if not isinstance(v, (list, dict))):
             return False                    # (the weekly tags' versions not known yet: hello once they are)
-        code = expect_code(expect)
+        code = plans_code(expect)
         if code == self.sent_hello:
             return True
         self.code = code
@@ -252,11 +314,18 @@ class Hub:
         return True
 
     def upload_built(self):
-        """The plans the road processes noted (note_built) sent to the plugin. -> how many."""
+        """The plans the road processes noted (note_built) sent to the plugin. -> how many. Only this session's
+        namespace's queue (out_dir) is read: a () session's out/, a decseen one's out-decseen-<epoch> (its own plans,
+        tq557 iso-D, Codex r6 P2-2), the other queues not read nor removed (a decseen session cannot find a () session's
+        plans: their markers wait for the () session after it, Codex r5 P3). None in an archive-on session (its plans
+        are its own namespace's, tq557 D3 S7 / iso-A, Codex r4 P1-3): no queue read."""
         pc = self.store()
         if pc is None or self.code is None:
             return 0
-        d = os.path.join(self.cache_dir, SUBDIR, "out")
+        import revisit
+        d = out_dir(self.cache_dir, revisit.namespace(self.cache_dir))
+        if d is None:
+            return 0
         try:
             names = os.listdir(d)
         except OSError:
@@ -300,7 +369,7 @@ class Hub:
 
     def prefetch(self, lat, lon, vx=0.0, vy=0.0, now=None):
         """Ask the plugin for the cells near (lat, lon) and ahead (vx, vy m/s east / north) we do not have. -> how
-        many asked."""
+        many asked. Never the cells whose plans here are made with data that stays on this computer (local_only)."""
         pc = self.store()
         if pc is None or self.code is None:
             return 0
@@ -319,7 +388,7 @@ class Hub:
         items = []
         asked = {v[1] for v in self.wanted.values()}
         for _d, cell in sorted(set(cells)):
-            if cell in asked or now - self.missed.get(cell, -1e9) < ASK_AGAIN_S or pc.has(cell):
+            if cell in asked or now - self.missed.get(cell, -1e9) < ASK_AGAIN_S or pc.has(cell) or local_only(cell):
                 continue
             key = f"plans/{pc.signature}/{cell[0]}_{cell[1]}_{cell[2]}"
             iid = item_id(self.code, key)
@@ -428,6 +497,10 @@ class Hub:
 
     def _keep(self, pc, key, cell, data):
         m = _KEY.fullmatch(key)
+        if m and local_only(cell):
+            self.stats["refused"] += 1
+            log.info("share: plans of %s refused (made here with data that stays on this computer)", key)
+            return
         if not m or m.group(1) != pc.signature or not valid_plans(data):
             self.stats["refused"] += 1
             log.info("share: plans of %s refused (not readable plans)", key)

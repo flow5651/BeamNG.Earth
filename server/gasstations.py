@@ -113,8 +113,8 @@ def _candidates(f):
     got = f.__dict__.get("_fuel_candidates")
     if got is not None:
         return got
-    cid = f.__dict__.get("_bnge_cell")
     import roads
+    cid = roads._fact_cell(f.__dict__)     # (None for a stand-in: its rows are not the real cell's, neither read nor kept)
     mk = (cid, "fuel_candidates") if cid is not None else None
     if mk is not None:          # (this process's, for another copy of the layer: the map data reloads them)
         with roads._FACTS_LOCK:
@@ -1858,6 +1858,16 @@ def tile_sites(frame, tx, ty, md, elev, cuts=None, pads=None, tried=None):
             sites.append(site)
     recs, skip = [], set()
     kept = list(_one_per_shop(sites))      # (twice: the stations, then the chargers beside them)
+    bands = getattr(elev, "content_bands", None)
+
+    def excluded(site):
+        if bands is None:
+            return False
+        xy = [(p["x"], p["y"]) for p in site.props + site.areas]
+        return bands.intersects(xy, filled=True) or any(bands.intersects(ring, filled=True) for ring in site.pad)
+
+    if bands:
+        kept = [site for site in kept if not excluded(site)]
     if tried is not None:
         laid = {site.station.id for site in kept}
         for st in owned:
@@ -1880,6 +1890,8 @@ def tile_sites(frame, tx, ty, md, elev, cuts=None, pads=None, tried=None):
         except Exception as e:
             log.debug("EV charger %s: %s", ch.id, e)
             continue
+        if site is not None and excluded(site):
+            site = None
         if tried is not None:
             tried.append(("ev",) + _ll_of(frame, ch.x, ch.y) + (site is not None,))
         if site is None:

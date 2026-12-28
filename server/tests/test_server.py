@@ -28,9 +28,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cdae  # noqa: E402
 import earthd  # noqa: E402
+import protocol  # noqa: E402
 import farpvs  # noqa: E402
 import revisitpack  # noqa: E402
 import farfield as ff  # noqa: E402
+import genground  # noqa: E402
 import geodesy  # noqa: E402
 import heightmap  # noqa: E402
 import imagery  # noqa: E402
@@ -67,10 +69,10 @@ def cells(keys, cell=256.0):
 
 class FakeImagery(imagery.Imagery):
     """Imagery whose 'downloads' are synthetic tiles: seeded noise, red channel 60 for usgs and
-    140 for the EOX layers (no network). usgs has data only east of LON (so the chain falls back to eox2023
-    west of it); counts every load."""
+    140 for the global Sentinel-2 layer (no network). usgs has data only east of LON (so the chain falls back to
+    eox2016 west of it); counts every load."""
 
-    def __init__(self, cache_dir, chain=("usgs", "eox2023", "eox2016"), **kw):     # (no lazy NAIP: timing)
+    def __init__(self, cache_dir, chain=("usgs", "eox2016"), **kw):     # (no lazy NAIP: timing)
         super().__init__(cache_dir, chain, **kw)
         self.loads = 0
 
@@ -116,10 +118,10 @@ class ServerHarness(unittest.TestCase):
         self.thread.start()
 
         async def start():
-            return await asyncio.start_server(
+            return await protocol.start_server(
                 lambda r, w: earthd.Connection(self.server, r, w).run(), "127.0.0.1", 0)
         self.srv = asyncio.run_coroutine_threadsafe(start(), self.loop).result(10)
-        self.c = Client(self.srv.sockets[0].getsockname()[1])
+        self.c = Client(protocol.listen_port(self.srv))
 
     def tearDown(self):
         self.c.close()
@@ -146,6 +148,21 @@ class ServerHarness(unittest.TestCase):
 
     def conn(self):
         return next(iter(self.server.connections))
+
+    def record_dispatch(self):
+        """[tile key] in the order the server starts their builds (Server.tile, on the event loop): its scheduling
+        decision. The send order is the builds' completion order, and under load one worker descheduled in a build lets
+        the others finish any number of later tiles first (gate 303: an under-block corner tile sent after 3 tiles
+        outside the block; a slack of tile_workers - 1 positions assumed every build took as long)."""
+        s, order, tile = self.server, [], self.server.tile
+
+        def spy(anchor, t, *a, **kw):
+            ck = s.far_ck(anchor.id, t.key)
+            if ck not in s.tiles and ck not in s.tile_inflight and ck not in s.renewing:
+                order.append(t.key)
+            return tile(anchor, t, *a, **kw)
+        s.tile = spy
+        return order
 
     def fs(self, vfs):
         self.assertTrue(vfs.startswith(f"/temp/beamngEarth/{self.server.sid}/"))
@@ -279,15 +296,19 @@ class ServerTest(ServerHarness):
         # --- teleport: anchor 1 with its first terrain at (0, 0) ---
         a1 = self.prepare_anchor(1, LAT, LON)
         self.assertEqual(set(a1), {"type", "requestId", "anchorId", "lat", "lon", "groundZ", "floorZ", "terrain",
-                                   "provisional"})
+                                   "provisional", "koppen"})
         self.assertFalse(a1["provisional"], "no grading here: the first block is the graded one")
         self.assertIsNone(a1["floorZ"], "not in a tunnel")
         aid = a1["anchorId"]
         h = self.check_terrain(a1["terrain"], 0.0, 0.0)
         self.assertEqual(a1["terrain"]["q"], 1 / 128)     # 600 m relief over the survey, under 512 m in a block (survey_q on block-sized windows, 2026-11-12)
-        self.assertEqual(a1["terrain"]["heightmap"], f"/temp/beamngEarth/{self.server.sid}/hm_{aid}_0_0.png")
+        self.assertRegex(a1["terrain"]["heightmap"], rf"^/temp/beamngEarth/{self.server.sid}/hm_{aid}_0_0_\d+\.png$")
         self.assertAlmostEqual(a1["groundZ"], h[1024, 1024], delta=0.001)   # sample (1024, 1024) = (0, 0)
 
+        dispatched = self.record_dispatch()
+        # (the camera before the commits: the builds started before the mod's first pose go by distance alone, and how
+        # many there are depends on the machine's load; MeshServerTest.start)
+        self.pose(aid, 0, 0)                # (a pose of a prepared, newer anchor commits it: connection_pose)
         c.send({"type": "commit_anchor", "anchorId": aid})
         c.send({"type": "commit_terrain", "anchorId": aid, "cx": 0, "cy": 0})
         self.pose(aid, 0, 0)
@@ -307,21 +328,19 @@ class ServerTest(ServerHarness):
         self.check_cover(far, aid, 0, 0, [(0, 0)])
         # The initial set is one-sided groups (nothing to replace).
         self.assertTrue(all(not s["remove"] for s in far.swaps))
-        # The 64 L0 tiles under the committed (2 km) block come first, then nearest-first.
+        # The 64 L0 tiles under the committed (2 km) block are built first, then nearest-first (the order the builds
+        # start in: record_dispatch; each built once).
+        dispatched = list(dispatched)       # (the initial set's)
+        self.assertEqual(sorted(dispatched), sorted(want))
         under = [m for m in tiles if overlaps(ff.tile_of(m["key"]).bbox, ff.Block(0, 0, self.block).bbox)]
-        # Builds run tile_workers at a time, so the last of them may finish after a tile that
-        # started alongside it (seen under CPU load): allow that much slack.
-        first = {m["key"] for m in tiles[:64 + self.server.tile_workers - 1]}
-        self.assertEqual(len(under), 64)
-        self.assertLessEqual({m["key"] for m in under}, first)
-        # The other tiles nearest first, up to the same completion-order jitter. The block tiles
-        # are left out: the slack above lets a corner one (1086 m away) arrive after position
-        # 64, ahead of the 1024 m ring outside the block (a flaky failure under CPU load when
-        # this took tiles[64:]).
         under_keys = {m["key"] for m in under}
+        self.assertEqual(len(under), 64)
+        self.assertEqual(set(dispatched[:64]), under_keys)
+        # The other tiles nearest first, up to tile_workers positions (the selection's own groups and ties). The block
+        # tiles are left out: a corner one (1086 m away) is farther than the 1024 m ring outside the block.
         # (view-weighted, 2026-10-16: the poses' camera looks north from 8 m behind the player)
         cone = ff.view_cone({"x": 0, "y": -8, "fx": 0, "fy": 1, "fovDeg": 60})
-        rest = [ff.view_distance(want[m["key"]], cone, 0, 0) for m in tiles if m["key"] not in under_keys]
+        rest = [ff.view_distance(want[k], cone, 0, 0) for k in dispatched if k not in under_keys]
         ds = sorted(rest)
         slack = self.server.tile_workers
         late = [i for i in range(len(rest)) if rest[i] > ds[min(i + slack, len(ds) - 1)]]
@@ -370,17 +389,28 @@ class ServerTest(ServerHarness):
 
         # --- prefetch: driving east at 30 m/s from x = 900 predicts a block at 1024 ---
         self.pose(aid, 900, 0, vx=30)
-        path = os.path.join(self.server.out_dir, f"hm_{aid}_1024_0.png")
+        key = (aid, 1024., 0.)
         end = time.monotonic() + 30
-        while not os.path.exists(path) and time.monotonic() < end:
+        while key not in self.server.hm and time.monotonic() < end:
             time.sleep(0.02)
-        self.assertTrue(os.path.exists(path), "prefetch did not build the predicted terrain")
+        self.assertIn(key, self.server.hm, "prefetch did not build the predicted terrain")
         time.sleep(0.2)
-        t0 = time.monotonic()
+        # Served from the cache: no build of that block again, the prefetched file sent (a reply time limit of 0.15 s
+        # measured the machine's load: 0.18 s with the interpreter contended).
+        cached = self.server.hm[key]["heightmap"]
+        built = []
+        make = self.server.make_heightmap
+
+        def counted(anchor, cx, cy, *a, **kw):
+            built.append((anchor.id, cx, cy))
+            return make(anchor, cx, cy, *a, **kw)
+        self.server.make_heightmap = counted
         c.send({"type": "prepare_terrain", "requestId": 6, "anchorId": aid, "cx": 1024, "cy": 0})
         tr, seen = c.until(lambda m: m["type"] == "terrain_ready", timeout=30)
+        self.server.make_heightmap = make
         self.assertEqual((tr["requestId"], tr["cx"]), (6, 1024.0))
-        self.assertLess(time.monotonic() - t0, 0.15)            # served from the cache
+        self.assertNotIn(key, built)
+        self.assertEqual(os.path.basename(tr["heightmap"]), cached)
         far.apply(seen)
         if not [m for m in seen if m["type"] == "far_done"] or self.conn().dirty:
             self.stream_until_done(far, aid)
@@ -429,13 +459,26 @@ class ServerTest(ServerHarness):
         self.pose(aid2, 0, 0, held={})                      # empty Lua table: may encode as {}
         # Deleted gradually, not in one burst (a burst stalled the game ~300 ms, in-game 2026-10-10):
         # once deletion has started there are still files left for a while.
-        # (delete_interval 2 ms: on Windows ~16 ms, its event loop's timer resolution)
-        end = time.monotonic() + 5 + 0.02 * before
+        # (delete_interval 2 ms: on Windows ~16 ms, its event loop's timer resolution; the pacing itself is
+        # DeleteQueueTest's)
+        # Waited for until the server says its part is done: the old anchor pruned (a prune waits while one of its
+        # builds runs) and the paced queue drained. A wall-clock limit measured the machine's load instead: under the
+        # gate's idle-priority lanes the loop, the delete thread and the builds took >20 ms per file of hops between
+        # them (gates 295, 298: 659 files left after 18 s while the queue was still draining).
+        s = self.server
+
+        async def drained():        # (on the loop: prune() forgets the anchor and queues its files in one callback)
+            return aid not in s.anchors and not s.delete_queue and not s._deleting
+
+        def server_done():
+            return asyncio.run_coroutine_threadsafe(drained(), self.loop).result(60)
+        end = time.monotonic() + 300
         partial = False
         while time.monotonic() < end:
+            done = server_done()        # (read before the listing: a file listed after it is a file the server left)
             n = len(glob.glob(os.path.join(self.server.out_dir, f"far_{aid}_*")))
             partial |= 0 < n < before
-            if n == 0:
+            if n == 0 or done:
                 break
             time.sleep(0.01)
         self.assertTrue(partial, "old tile files were deleted all at once")
@@ -547,6 +590,37 @@ class ServerTest(ServerHarness):
             self.assertIn(key, s.hm)
         s.connections = set()
 
+    @mock.patch.object(earthd, "HM_CACHE", 4)
+    def test_eviction_drops_the_blocks_the_mod_never_had_first(self):
+        """Daytona laps (2026-11-19): ~30 prefetched guesses a lap beside the ~10 blocks the mod asked for pushed those
+        out before the car was back on them. The guesses go first, then the used ones, least recently used first."""
+        s = self.server
+        s.hm.clear()
+        s.hm_committed.clear()
+        s.hm_sent.clear()
+        used = [(1, 0.0, 0.0), (1, 128.0, 0.0), (1, 256.0, 0.0)]
+        for key in used:
+            s.hm[key] = {}
+            s.hm_sent.append(key)
+        guesses = [(1, 0.0, 512.0), (1, 0.0, 640.0), (1, 0.0, 768.0)]
+        for key in guesses:
+            s.hm[key] = {}
+        s.hm_committed.append(used[-1])
+        s.evict_heightmaps(fresh=guesses[-1])
+        self.assertEqual(set(s.hm), {used[0], used[1], used[2], guesses[-1]})
+        self.assertIn(used[0], s.hm_sent.ever)
+        self.assertNotIn(guesses[0], s.hm_sent.ever)
+        s.hm[(1, 0.0, 896.0)] = {}           # (one more: the last guess goes, no longer the fresh one)
+        s.evict_heightmaps(fresh=(1, 0.0, 896.0))
+        self.assertEqual(set(s.hm), set(used) | {(1, 0.0, 896.0)})
+        s.hm_sent.append((1, 0.0, 896.0))    # (the mod has it: now the least recently used it had goes, never protected)
+        s.hm[(1, 0.0, 1024.0)] = {}
+        s.evict_heightmaps(fresh=(1, 0.0, 1024.0))
+        self.assertEqual(set(s.hm), {used[1], used[2], (1, 0.0, 896.0), (1, 0.0, 1024.0)})
+        self.assertNotIn(used[0], s.hm_sent.ever)
+        s.hm.clear()
+        s.removes_flush()
+
     def test_a_slow_terrain_request_is_logged_and_still_answered(self):
         c = self.c
         self.hello()
@@ -594,9 +668,9 @@ class ServerTest(ServerHarness):
         async def run():
             conn = self.conn()
             conn.active = 1
-            conn._retire([(1, "0_0_0")])
+            conn.far.retire_at((1, "0_0_0"), time.monotonic())
             used = self.server.in_use()
-            conn.retired[(1, "0_0_0")] -= 61.0
+            conn.far.retire_at((1, "0_0_0"), conn.retired[(1, "0_0_0")] - 61.0)
             return used, self.server.in_use()
         self.hello()
         used, later = asyncio.run_coroutine_threadsafe(run(), self.loop).result(10)
@@ -627,18 +701,22 @@ class ServerTest(ServerHarness):
         a = self.prepare_anchor(1, LAT, LON)
         aid = a["anchorId"]
         c.send({"type": "commit_anchor", "anchorId": aid})
+        heights = {0: os.path.basename(a["terrain"]["heightmap"])}
         for n, cx in enumerate(range(256, 256 * 10, 256)):
             c.send({"type": "prepare_terrain", "requestId": 10 + n, "anchorId": aid, "cx": cx, "cy": 0})
             m, _ = c.until(lambda m: m["type"] == "terrain_ready" and m["requestId"] == 10 + n, timeout=60)
+            heights[cx] = os.path.basename(m["heightmap"])
             if n == 2:
                 c.send({"type": "commit_terrain", "anchorId": aid, "cx": cx, "cy": 0})
-        time.sleep(0.2)
+        end = time.monotonic() + 20             # (the cache's trimming deletes run on a thread: wait for them, not a fixed 0.2 s)
+        while time.monotonic() < end and len(glob.glob(os.path.join(self.server.out_dir, "hm_*.png"))) > earthd.HM_CACHE:
+            time.sleep(0.02)
         files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(self.server.out_dir, "hm_*.png")))
         self.assertLessEqual(len(files), earthd.HM_CACHE, files)
         # Never deleted: the committed terrain, the two before it, the last two handed out.
-        for name in (f"hm_{aid}_0_0.png", f"hm_{aid}_768_0.png", f"hm_{aid}_2048_0.png", f"hm_{aid}_2304_0.png"):
-            self.assertIn(name, files)
-        self.assertNotIn(f"hm_{aid}_256_0.png", files)
+        for cx in (0, 768, 2048, 2304):
+            self.assertIn(heights[cx], files)
+        self.assertNotIn(heights[256], files)
         # Unknown anchor / missing fields -> terrain_error; the connection stays up.
         c.send({"type": "prepare_terrain", "requestId": 99, "anchorId": 42, "cx": 0, "cy": 0})
         m, _ = c.until(lambda m: m["type"] == "terrain_error", timeout=10)
@@ -724,10 +802,15 @@ class MeshServerTest(ServerHarness):
     near_visual = "mesh"
     with_imagery = True
 
-    def start(self, x=0.0, y=0.0):
+    def start(self, x=0.0, y=0.0, cam_first=False):
+        """cam_first: a pose (its camera) before the commits. The mod sends it a frame after them; the builds the server
+        starts meanwhile go by distance alone (it has no view cone yet), and how many depends on the machine's load."""
         far = FarState()
         self.hello()
         aid = self.prepare_anchor(1, LAT, LON)["anchorId"]
+        self.dispatched = self.record_dispatch()
+        if cam_first:
+            self.pose(aid, x, y)        # (a pose of a prepared, newer anchor commits it: connection_pose)
         self.c.send({"type": "commit_anchor", "anchorId": aid})
         self.c.send({"type": "commit_terrain", "anchorId": aid, "cx": 0, "cy": 0})
         self.pose(aid, x, y)
@@ -737,7 +820,9 @@ class MeshServerTest(ServerHarness):
 
     def test_session(self):
         c = self.c
-        far, aid, done, seen, dt = self.start()
+        # (the camera before the first build: under the gate's load up to a worker round of tiles was started before
+        # the mod's first pose and sent first, ranked [0, 0, 0, 16, ...] by view distance, gates 295 and 298)
+        far, aid, done, seen, dt = self.start(cam_first=True)
         stats = self.server.level_stats
         print(f"\n  mesh initial set: {done['count']} tiles in {dt:.2f} s (synthetic DEM + imagery); "
               "per level build/texture ms: " + ", ".join(
@@ -754,15 +839,18 @@ class MeshServerTest(ServerHarness):
         self.check_swaps(seen, aid)
         self.check_cover(far, aid, 0, 0, [])
         self.assertFalse([m for m in tiles if "sink" in m])
-        # nearest first (view-weighted: the poses' camera looks north from 8 m behind the player), up to the
-        # builds' completion-order jitter
+        # nearest first (view-weighted: the poses' camera looks north from 8 m behind the player), by the order the
+        # builds start in (record_dispatch: the sends are in completion order, any number apart under load), up to
+        # tile_workers positions
+        dispatched = list(self.dispatched)  # (the initial set's)
+        self.assertEqual(sorted(dispatched), sorted(want))
         cone = ff.view_cone({"x": 0, "y": -8, "fx": 0, "fy": 1, "fovDeg": 60})
         vd = sorted(ff.view_distance(ff.tile_of(k), cone, 0, 0) for k in want)
         slack = self.server.tile_workers
-        ranks = [sum(1 for v in vd if v < ff.view_distance(ff.tile_of(m["key"]), cone, 0, 0)) for m in tiles[:8]]
-        self.assertTrue(all(ff.view_distance(ff.tile_of(m["key"]), cone, 0, 0) <= vd[8 + slack] for m in tiles[:8]),
-                        f"the first 8 sent ranked {ranks} by view distance (slack {slack})")
-        self.assertEqual(tiles[0]["level"], ex)
+        ranks = [sum(1 for v in vd if v < ff.view_distance(ff.tile_of(k), cone, 0, 0)) for k in dispatched[:8]]
+        self.assertTrue(all(ff.view_distance(ff.tile_of(k), cone, 0, 0) <= vd[8 + slack] for k in dispatched[:8]),
+                        f"the first 8 built ranked {ranks} by view distance (slack {slack})")
+        self.assertEqual(ff.tile_of(dispatched[0]).level, ex)
         # textures: DXT1 with mips, the layout's size per level (32 cells: TEX_NEAR for the two
         # finest levels, TEX_FAR beyond; 64: 256 px to L1, 512 from L2); shapes name the material
         # and have the layout's triangle count (8704 with 64 cells) up to L0
@@ -774,7 +862,7 @@ class MeshServerTest(ServerHarness):
                 self.assertEqual(px, earthd.TEX_NEAR if m["level"] <= -1 else earthd.TEX_FAR)
             else:
                 self.assertEqual(px, 512 if m["level"] >= 2 else 256)
-            self.assertEqual((w, h, mips, fourcc), (px, px, int(math.log2(px)) + 1, b"DXT1"))
+            self.assertEqual((w, h, mips, fourcc), (px, px, int(math.log2(px)) + 1, b"DX10" if imagery.FAR_SRGB else b"DXT1"))
             shape = cdae.read(self.fs(m["shape"]))
             self.assertEqual(shape["materials"][0]["name"], m["material"])
             self.assertEqual(shape["meshes"][0]["tverts2"][0], shape["meshes"][0]["verts"][0])
@@ -839,6 +927,7 @@ class MeshServerTest(ServerHarness):
         quiet = self.c.drain(0.6)
         self.assertFalse([m for m in quiet if m["type"].startswith("far_")], quiet[:3])
 
+    @mock.patch.object(genground, "ON", False)      # (the 1 m photos' failures: BNE_GEN_GROUND=off)
     def test_imagery_failure_allocates_fallback_material_for_retexture(self):
         """Under temporary network trouble (online mode), tiles receive a pooled material and fallback
         texture so they can be retextured in-place via far_retex once the host recovers (ROADMAP)."""
@@ -860,6 +949,7 @@ class MeshServerTest(ServerHarness):
         self.assertTrue(shape["materials"][0]["name"].startswith("bngEarthFar_"))
         self.assertNotEqual(shape["meshes"][0]["tverts2"][0], 0)
 
+    @mock.patch.object(genground, "ON", False)      # (the 1 m photos' failures: BNE_GEN_GROUND=off)
     def test_offline_imagery_failure_falls_back_to_palette(self):
         """In offline mode, tiles keep the shared palette material (bnge_far_palette) with no per-tile
         material slot."""
@@ -881,12 +971,13 @@ class MeshServerTest(ServerHarness):
         self.assertEqual(shape["materials"][0]["name"], ff.MATERIAL)
         self.assertEqual(shape["meshes"][0]["tverts2"][0], 0)
 
+    @mock.patch.object(genground, "ON", False)      # (the 1 m photos' failures: BNE_GEN_GROUND=off)
     def test_temporary_full_breaker_outage_allocates_material_and_recovers_via_retex(self):
         """When all breakers are open during a full temporary outage (Fetcher.offline is True,
         but offline_flag is False), tiles still receive fallback material and recover in-place via
         far_retex once breakers close and hosts recover."""
         class Broken(FakeImagery):
-            def render(self, *a, **kw):
+            def render_where(self, *a, **kw):
                 raise imagery.ImageryError("temporary outage: all breakers open")
         working_dir = os.path.join(self.tmp.name, "cache", "working")
         broken_dir = os.path.join(self.tmp.name, "cache", "broken")
@@ -917,10 +1008,9 @@ class MeshServerTest(ServerHarness):
         self.server.imagery = FakeImagery(working_dir)
         for h_name in all_hosts:
             b = self.server.net.host(h_name).breaker
-            b.state = "closed"
-            b.open_until = 0.0
-            b.failures.clear()
-            b.probing = False
+            with mock.patch.object(b, "clock", return_value=b.open_until):
+                self.assertEqual(b.allow()[:2], (True, True))
+                self.assertTrue(b.success())
         self.assertFalse(self.server.net.offline)
 
         # Close circuit for imagery hosts to trigger recovery
@@ -1274,14 +1364,93 @@ class DeleteQueueTest(unittest.TestCase):
             mesh.queue_delete([kept], (1, "0_0_0"))         # evicted, then built again (below)
             mesh.queue_delete(paths)
             mesh.tiles[(1, "0_0_0")] = object()
-            await asyncio.sleep(2.0)
+            # (until WANT deletes ran, not for a fixed window: how many run per wall second depends on the machine)
+            end = time.monotonic() + 30.0
+            while len(times) < want and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+        cap = earthd.DELETE_MAX_RATE
+        want = 60
         asyncio.run(run())
         self.assertTrue(os.path.exists(kept))
-        # ~40 files/s, evenly spaced (one per step): never more than a few in any 0.1 s
-        self.assertGreater(len(times), 1.5 * earthd.DELETE_MAX_RATE)
-        self.assertLess(len(times), 2.0 * earthd.DELETE_MAX_RATE + 5)
+        # What this real-time test proves, and what it does not. A loaded machine (the gate runs the heavy tests beside
+        # this one) wakes the loop late; when the next due time has already passed the limiter restarts from now instead
+        # of catching up, so a fixed 2 s window held 36, 54, then 5 and 1 deletes (gates 3 and 4 2026-12-05, gate B
+        # 2026-12-14). So no per-wall-second floor is asserted. Proved: at least WANT deletes ran within 30 s (a
+        # limiter slower than ~2 deletes/s, or stalled, fails, a stalled one after ~30 s; a limiter slower than the cap
+        # but faster than that PASSES here: the schedule itself is pinned by test_limiter_schedule below, with a fake
+        # clock); over the real elapsed time the rate never exceeds 1.15x the cap (46/s; the cap is 40/s: this is also
+        # a mean gap of at least ~0.87 of the cap's gap); no half second holds more than 1.5x the cap's share (32
+        # deletes); the rebuilt tile keeps its file. Not proved: even spacing (some zero gaps are allowed, only the 5th
+        # percentile is checked), that the rate reaches the cap, nor that the real dispatch path adds no per-delete
+        # latency (beyond ~0.5 s each: the fake-clock test does not see it).
+        self.assertGreaterEqual(len(times), want, "the limiter keeps delivering (30 s deadline, not a rate floor)")
         dt = np.diff(times)
-        self.assertGreater(float(np.median(dt)), 0.5 / earthd.DELETE_MAX_RATE)
+        elapsed = times[-1] - times[0]
+        self.assertLessEqual((len(times) - 1) / elapsed, 1.15 * cap, "never faster than the cap, over the real time")
+        self.assertGreater(float(np.percentile(dt, 5)), 0.0)
+        # (a burst: any 0.5 s window holding far more than the cap allows)
+        w = 0.5
+        most = max(int(((np.array(times) >= t) & (np.array(times) < t + w)).sum()) for t in times)
+        self.assertLessEqual(most, 1.5 * cap * w + 2, "no burst in any half second")
+
+    def test_limiter_schedule(self):
+        """The limiter's schedule on a fake clock (no machine speed involved): after every delete the next one is
+        requested one gap after the previous one was DUE, not after it ran; a stall longer than a gap restarts the
+        schedule from now (one gap ahead, never an immediate catch-up burst); lateness below a gap keeps the original
+        schedule (the average rate holds)."""
+        import heapq
+        from unittest import mock
+
+        class Fut:
+            def add_done_callback(self, cb):
+                cb(self)
+
+        class Loop:
+            def __init__(self):
+                self.now, self.q, self.n = 0.0, [], 0
+
+            def time(self):
+                return self.now
+
+            def call_later(self, delay, fn, *a):
+                self.n += 1
+                heapq.heappush(self.q, (self.now + delay, self.n, delay, fn))
+
+            def is_closed(self):
+                return False
+
+        def drive(late, steps=40):
+            """Run `steps` deletes; late(i) = seconds the i-th step runs after its requested time. Returns the
+            (requested delay, time the step ran) of each."""
+            mesh = self.make("mesh")
+            mesh._remove = lambda p: None
+            loop = Loop()
+            ran, delays = [], []
+            with mock.patch.object(earthd.asyncio, "get_running_loop", return_value=loop), \
+                    mock.patch.object(earthd.farowner, "dispatch", lambda lp, pool, fn: (fn(), Fut())[1]):
+                mesh.queue_delete([f"f{k}" for k in range(3000)])      # gap = the cap's, 1/40 s
+                for i in range(steps):
+                    when, _, delay, fn = heapq.heappop(loop.q)
+                    delays.append(delay)
+                    loop.now = when + late(i)
+                    ran.append(loop.now)
+                    fn()
+            return mesh.delete_gap(), delays, ran
+
+        gap, delays, ran = drive(lambda i: 0.0)
+        self.assertAlmostEqual(gap, 1 / earthd.DELETE_MAX_RATE)
+        for d in delays:
+            self.assertAlmostEqual(d, gap, msg="on time: one gap to the next")
+        # lateness below a gap (alternately 0 and 0.8 gap): every step still lands on its original slot
+        gap, delays, ran = drive(lambda i: 0.8 * gap if i % 2 else 0.0)
+        for i, t in enumerate(ran):
+            self.assertAlmostEqual(t - (0.8 * gap if i % 2 else 0.0), (i + 1) * gap, msg="the schedule is kept")
+        # a stall of 40 gaps at step 10: the next one is one gap after the stall (no catch-up), later ones a gap apart
+        gap, delays, ran = drive(lambda i: 40 * gap if i == 10 else 0.0)
+        self.assertAlmostEqual(delays[11], gap, msg="after the stall: one gap ahead, not 0")
+        self.assertGreater(min(delays), 0.0)
+        for a, b in zip(ran[11:], ran[12:]):
+            self.assertAlmostEqual(b - a, gap, msg="no burst after the stall")
 
     def test_a_slow_delete_does_not_hold_the_event_loop(self):
         """os.remove under a busy disk held the event loop 2.8 and 5.0 s after a teleport (2026-11-09): the file work
@@ -1311,6 +1480,10 @@ class DeleteQueueTest(unittest.TestCase):
                 t = now
                 if 0.2 < sum(gaps) < 0.3:
                     mesh.tiles[(1, "0_0_1")] = object()     # built again while the slow one held the thread
+            for _ in range(400):                # (then wait for the delete itself, up to 20 s: a loaded machine runs the 1 s one late)
+                if not os.path.exists(slow):
+                    break
+                await asyncio.sleep(0.05)
         asyncio.run(run())
         self.assertLess(max(gaps), 0.5, "the event loop kept running during a 1 s delete")
         self.assertFalse(os.path.exists(slow))
@@ -1373,7 +1546,11 @@ class GeoFilesTest(unittest.TestCase):
             with mock.patch.object(earthd.os, "listdir", counted):
                 for x in range(5, 9):
                     s.geo_dropped("roads", (x, 7), f"g17_{x}_7", grace=0.02)
-                await asyncio.sleep(1.0)
+                for _ in range(400):            # (wait for the batch's deletes, up to 20 s, not a fixed 1 s: a loaded machine runs it late)
+                    if not any(os.path.exists(os.path.join(s.out_dir, n)) for n in names):
+                        break
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.2)        # (a second listing would come with a later batch: leave room for it)
         asyncio.run(run())
         self.assertEqual(len([c for c in calls if c == s.out_dir]), 1, calls)
         for n in names:
@@ -1389,7 +1566,11 @@ class GeoFilesTest(unittest.TestCase):
         async def run():
             s.geo_dropped("roads", (5, 7), "g17_5_7", grace=0.05)
             s.geo_dropped("roads", (6, 7), "g17_6_7", grace=0.05)      # (another game still has it)
-            await asyncio.sleep(1.0)
+            for _ in range(400):                # (wait for the deletes themselves, up to 20 s: a loaded machine runs them late)
+                if not any(os.path.exists(os.path.join(s.out_dir, n)) for n in gone):
+                    break
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)            # (room for a wrong delete of the held file)
         asyncio.run(run())
         for n in gone:
             self.assertFalse(os.path.exists(os.path.join(s.out_dir, n)), n)
@@ -1670,6 +1851,22 @@ class MachineProfileTest(unittest.TestCase):
             self.assertFalse(earthd.photo_process(8, False))
         with mock.patch.dict(os.environ, {"BNGE_PHOTO_PROCESS": "on"}):
             self.assertTrue(earthd.photo_process(4, True))
+
+    def test_far_processes_by_the_chosen_cores(self):
+        """tq248: the far-tile processes were sized from os.cpu_count() whatever server cores the player chose: at
+        most FAR_PER_CORE per chosen core; Auto as before."""
+        import budget
+        for cores, want in (("", 10), ("auto", 10), ("4", 8), ("2", 4), ("1", earthd.WORKERS), ("8", 10)):
+            a = self._args()
+            env = {"BNGE_SERVER_CORES": cores} if cores != "auto" else {}
+            with mock.patch.dict(os.environ, env), mock.patch.object(budget, "road_processes", return_value=4), \
+                    mock.patch.object(budget, "total_gb", return_value=34.4), \
+                    mock.patch.object(budget, "desktop_sizes", return_value=(0, 0, 0, 0, 16, 18)), \
+                    mock.patch.object(earthd.os, "cpu_count", return_value=16):
+                if cores == "auto":
+                    os.environ.pop("BNGE_SERVER_CORES", None)
+                earthd.machine_profile(a, False)
+            self.assertEqual(a.far_max, want, cores)
 
     def test_desktop(self):
         import budget

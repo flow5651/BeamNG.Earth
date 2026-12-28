@@ -4,6 +4,7 @@ rows as the heightmap's), the cached land cover that never waits for the network
 writing the masks next to the heightmap and naming them in the terrain message."""
 import os
 import sys
+import struct
 import tempfile
 import unittest
 
@@ -24,10 +25,65 @@ class ClassifyTest(unittest.TestCase):
     def test_classes_map_to_materials(self):
         classes = np.array([[0, 10, 20, 30], [40, 50, 60, 70], [80, 90, 95, 100]], np.uint8)
         idx = sf.classify(classes, np.zeros(classes.shape), 2.0)
-        self.assertEqual(idx.tolist(), [[sf.DIRT, sf.GRASS, sf.DUSTY, sf.GRASS], [sf.DIRT, sf.DIRT, sf.LOOSE, sf.SNOW],
+        self.assertEqual(idx.tolist(), [[sf.DIRT, sf.FOREST, sf.DUSTY, sf.GRASS], [sf.CROP, sf.DIRT, sf.LOOSE, sf.SNOW],
                                         [sf.MUD, sf.MUD, sf.MUD, sf.GRASS]])
+
+    def test_arid_grassland_is_dry_grass(self):
+        """Grassland in Koppen B (arid) is dry grass, elsewhere grass (2026-11-16); without positions, grass."""
+        classes = np.full((2, 2), 30, np.uint8)
+        lat = np.array([[36.1, 36.1], [52.0, 52.0]])      # Las Vegas valley (BWh), the Netherlands (Cfb)
+        lon = np.array([[-115.2, -115.2], [5.0, 5.0]])
+        idx = sf.classify(classes, np.zeros(classes.shape), 2.0, lat, lon)
+        self.assertEqual(idx.tolist(), [[sf.DRYGRASS, sf.DRYGRASS], [sf.GRASS, sf.GRASS]])
+        self.assertEqual(sf.classify(classes, np.zeros(classes.shape), 2.0).tolist(), [[sf.GRASS] * 2] * 2)
+
+    def test_new_layers_fold_like_their_kin(self):
+        """Forest floor, dry grass, crop soil and sand fold like the land cover they replaced; the look-alike merges
+        keep one ground model per pair."""
+        for m in (sf.FOREST, sf.DRYGRASS, sf.CROP, sf.SAND):
+            self.assertIn(m, sf.FOLD_FROM)
+        for a, b in sf.LOOKALIKE:
+            self.assertEqual(sf.MATERIALS[a][1], sf.MATERIALS[b][1], (sf.MATERIALS[a], sf.MATERIALS[b]))
         self.assertEqual(sf.MATERIALS[sf.DIRT], ("beamngEarthDirt", "DIRT"))
-        self.assertEqual(sf.DIRT, len(sf.MATERIALS) - 1, "the default material goes last (ties pick the later layer)")
+
+    # MATERIALS as of 899a9f75 (before the layers of 2026-11-16): the indices blockcache kept blocks under
+    OLD_MATERIALS = (("bngEarthGroundAsphalt", "ASPHALT_OLD"), ("bngEarthGroundGrass", "GRASS"),
+                     ("bngEarthGroundDusty", "DIRT_DUSTY"), ("bngEarthGroundLoose", "DIRT_DUSTY_LOOSE"),
+                     ("bngEarthGroundRock", "ROCK"), ("bngEarthGroundSnow", "SNOW"), ("bngEarthGroundMud", "MUD"),
+                     ("bngEarthGroundCobble", "COBBLESTONE"), ("bngEarthGroundLawn", "GRASS"),
+                     ("bngEarthGroundGolfRough", "GRASS"), ("bngEarthGroundGolfFairway", "GRASS"),
+                     ("bngEarthGroundGolfGreen", "GRASS"), ("bngEarthGroundGolfBunker", "SAND"),
+                     ("bngEarthGroundPavers", "ASPHALT_OLD"), ("bngEarthGroundBrick", "COBBLESTONE"),
+                     ("beamngEarthDirt", "DIRT"))
+
+    def test_persisted_indices_keep_their_materials(self):
+        """A block kept before new layers (blockcache: its material index map; a stale generation is shown after an
+        update) means the same materials now: every old index names the same material and ground model, in the
+        block's .ter (write_ter's material list) and its masks (Codex review 2026-11-16: index 15, dirt, had become
+        the forest floor)."""
+        self.assertEqual(sf.MATERIALS[:len(self.OLD_MATERIALS)], self.OLD_MATERIALS)
+        old = np.arange(64 * 64, dtype=np.int64).reshape(64, 64) % len(self.OLD_MATERIALS)
+        idx = old.astype(np.uint8)
+        with tempfile.TemporaryDirectory() as d:
+            name, used = sf.write_ter(d, "old.ter", np.zeros((64, 64), np.uint16), idx)
+            data = open(os.path.join(d, name), "rb").read()
+            n = struct.unpack_from("<I", data, 1)[0]
+            off = 5 + 2 * n * n
+            lay = np.frombuffer(data[off:off + n * n], np.uint8).reshape(n, n)
+            o, names = off + n * n + 4, []
+            for _ in range(struct.unpack_from("<I", data, off + n * n)[0]):
+                names.append(data[o + 1:o + 1 + data[o]].decode())
+                o += 1 + data[o]
+            self.assertEqual(names[-1], "beamngEarthDirt", "the listing ends with the default dirt")
+            kept = lay != heightmap.TER_HOLE            # (write_ter's edge holes)
+            self.assertGreater(int(kept.sum()), 60 * 60)
+            got = np.array(names, object)[lay[kept]]
+            want = np.array([m for m, _ in self.OLD_MATERIALS], object)[old[kept]]
+            self.assertTrue((got == want).all(), "every sample its old material")
+            masks = sf.write_masks(idx, d, "old")
+            for i, (m, _) in enumerate(self.OLD_MATERIALS):
+                mk = np.array(Image.open(os.path.join(d, masks[i])))
+                self.assertTrue(np.array_equal(mk == 255, old == i), m)
 
     def test_unknown_class_is_dirt(self):
         self.assertEqual(sf.classify(np.array([[7, 255]], np.uint8), np.zeros((1, 2)), 2.0).tolist(), [[sf.DIRT, sf.DIRT]])
@@ -82,6 +138,377 @@ def _glob(lay, used):
     lut = np.full(256, 255, np.uint8)
     lut[:len(used)] = used
     return lut[lay]
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# origin/dev before S3 of PR #1574 (S0's level and mod assets in, no New Zealand surface): the surface every place outside
+# New Zealand keeps. Pinned, not origin/dev: once S3 is on dev, dev would compare with itself. A later deliberate change
+# of the ground elsewhere moves this pin (or sets BNGE_PARITY_REF).
+PARITY_REF = "5efcc20b0"
+
+
+def _pinned(name):
+    """server/<name>.py at PARITY_REF (BNGE_PARITY_REF: another ref) as a module of its own, or None when that commit is
+    not here (no git, a git archive, a shallow clone). It executes the Python source `git show` prints from this
+    repository's own history (exec, under its own module name; today's modules for its imports). A ref asked for by
+    name that cannot be read fails, and so does a pinned module that no longer loads with today's modules."""
+    import subprocess
+    import types
+    explicit = os.environ.get("BNGE_PARITY_REF")
+    ref = explicit or PARITY_REF
+    try:
+        src = subprocess.run(["git", "show", f"{ref}:server/{name}.py"], cwd=ROOT, capture_output=True, text=True,
+                             check=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        if explicit:
+            raise
+        return None
+    mod = types.ModuleType(f"{name}_parity_ref")
+    mod.__file__ = os.path.join(ROOT, "server", f"{name}.py")
+    sys.modules[mod.__name__] = mod
+    exec(compile(src, f"{ref}:server/{name}.py", "exec"), mod.__dict__)
+    return mod
+
+
+def _block(lat0, lon0, rows, cols, square=2.0):
+    """(lat, lon) of a rows x cols lattice `square` m apart, row 0 at lat0 (north), column 0 at lon0 (west)."""
+    r, c = np.mgrid[0:rows, 0:cols].astype(np.float64)
+    return lat0 - r * square / sf.M_PER_DEG, lon0 + c * square / (sf.M_PER_DEG * np.cos(np.radians(lat0)))
+
+
+def _valley(cols, square, step_deg):
+    """Heights rising east by one step of step_deg[x] degrees after column x: the slope classify measures at a column
+    is the mean of the tangents of the steps either side (the one step at an edge)."""
+    return np.concatenate([[0.0], np.cumsum(square * np.tan(np.radians(step_deg)))])[:cols]
+
+
+def _message(info, materials=None):
+    """The block's terrain message as earthd.Connection.terrain_msg makes it (materials None) or as the native call
+    makes it with `materials` (PARITY_REF's terrain_msg passed its surface.MATERIALS): a stand-in server, no far cover."""
+    import types
+    from unittest import mock
+    conn = earthd.Connection.__new__(earthd.Connection)
+    conn.s = types.SimpleNamespace(vfs_dir="v", layout=types.SimpleNamespace(block=1024), note_base=lambda k, b: None)
+    key = ("a1", 0.0, 0.0)
+    if materials is not None:
+        return earthd.fast._ef.terrain_message(conn, key, dict(info), heightmap.SQUARE, materials)
+    with mock.patch.object(earthd.Connection, "far_cover", lambda self, k, i: {}):
+        return earthd.Connection.terrain_msg(conn, key, dict(info))
+
+
+def _mask_files(d):
+    """{file name: bytes} of the masks in folder d."""
+    out = {}
+    for n in sorted(os.listdir(d)):
+        with open(os.path.join(d, n), "rb") as f:
+            out[n] = f.read()
+    return out
+
+
+class NewZealandBushTest(unittest.TestCase):
+    """New Zealand's bush floor (S3 of PR #1574, thrashcardiom): WorldCover tree cover inside NZ_BOX is the bush layer
+    (bngEarthGroundBush: no grass, ferns and bush plants, groundcover.lua), and stays bush up to NZ_BUSH_ROCK_DEG."""
+
+    def test_new_zealand_bush_has_no_grass(self):
+        """No grass under the trees of New Zealand's bush."""
+        classes = np.array([[10, 30], [10, 20]], np.uint8)
+        u = np.zeros((2, 2))
+        nz = sf.classify(classes, u, 1.0, np.full((2, 2), -35.6), np.full((2, 2), 174.0))
+        self.assertEqual(nz.tolist(), [[sf.BUSH, sf.GRASS], [sf.BUSH, sf.DUSTY]])
+        for lat, lon in ((-33.9, 151.2), (52.0, 5.0)):
+            got = sf.classify(classes, u, 1.0, np.full((2, 2), lat), np.full((2, 2), lon))
+            self.assertEqual(got.tolist(), [[sf.FOREST, sf.GRASS], [sf.FOREST, sf.DUSTY]], "elsewhere as before")
+        self.assertEqual(sf.MATERIALS[sf.BUSH], ("bngEarthGroundBush", "DIRT"))
+        import vegetation
+        if hasattr(vegetation, "NZ_BOX"):       # (S2 of #1574, the bush's trees: one box for both)
+            self.assertEqual(sf.NZ_BOX, vegetation.NZ_BOX)
+
+    def test_new_zealands_bush_stays_on_steep_ground(self):
+        """Tree cover in New Zealand is bush up to NZ_BUSH_ROCK_DEG, rock past it; other ground and other countries
+        are rock from ROCK_SLOPE_DEG as before."""
+        n = 8
+        x = np.tile(np.arange(n) * 2.0, (n, 1))
+        tree, grass = np.full((n, n), 10, np.uint8), np.full((n, n), 30, np.uint8)
+        nz = (np.full((n, n), -35.6), np.full((n, n), 174.0))
+        au = (np.full((n, n), -33.9), np.full((n, n), 151.2))
+        deg = lambda d: x * np.tan(np.radians(d))   # noqa: E731
+        for d, want in ((27.0, sf.BUSH), (42.0, sf.BUSH), (49.0, sf.BUSH), (52.0, sf.ROCK), (70.0, sf.ROCK)):
+            self.assertTrue((sf.classify(tree, deg(d), 2.0, *nz) == want).all(), d)
+        self.assertTrue((sf.classify(grass, deg(42.0), 2.0, *nz) == sf.ROCK).all(), "open ground")
+        self.assertTrue((sf.classify(tree, deg(42.0), 2.0, *au) == sf.ROCK).all(), "elsewhere")
+        self.assertTrue((sf.classify(tree, deg(27.0), 2.0, *au) == sf.FOREST).all())
+
+    def test_appended_and_handled_like_the_forest_floor(self):
+        """BUSH is a new index at the end (blockcache keeps blocks' index maps: the 20 before mean what they meant), and
+        every land-cover rule that takes the forest floor takes the bush too."""
+        self.assertEqual(sf.BUSH, len(sf.MATERIALS) - 1)
+        self.assertEqual(sf.BUSH, 20)
+        for rule in (sf.VERGE_FROM, sf.SNOW_FROM, sf.FOLD_FROM):
+            self.assertIn(sf.FOREST, rule)
+            self.assertIn(sf.BUSH, rule)
+
+    def test_the_level_and_the_mod_have_every_layer(self):
+        """S0's level TerrainMaterials (with the server's ground models), terrain.lua's looks and groundcover.lua's bush
+        layer name what the server lists."""
+        import json
+        lua = os.path.join(ROOT, "mod", "beamng_earth", "lua", "ge", "extensions", "beamngEarth")
+        with open(os.path.join(ROOT, "mod", "beamng_earth", "levels", "beamng_earth", "art", "terrains",
+                               "main.materials.json")) as f:
+            level = json.load(f)
+        with open(os.path.join(lua, "terrain.lua")) as f:
+            terrain = f.read()
+        with open(os.path.join(lua, "groundcover.lua")) as f:
+            groundcover = f.read()
+        for name, model in sf.MATERIALS:
+            with self.subTest(name):
+                self.assertEqual(level.get(name, {}).get("class"), "TerrainMaterial")
+                self.assertEqual(level[name].get("groundmodelName"), model)
+                self.assertIn(f"  {name} = ", terrain)
+        self.assertIn("  bngEarthGroundBush = look(", terrain)
+        self.assertIn("M.BUSH = 'bngEarthGroundBush'", groundcover)
+
+    def test_box_edges(self):
+        """NZ_BOX's edges are inclusive and lie in the open sea; the islands around it keep the forest floor (the
+        Chatham Islands too, east of the antimeridian: left for later, as in S1's buildings)."""
+        inside = ((-34.0, 172.7), (-47.6, 167.8), (-41.3, 166.0), (-41.3, 179.0), (-34.43, 172.68), (-47.0, 167.8),
+                  (-45.03, 168.66), (-36.85, 174.76), (-41.29, 174.78))
+        outside = ((-33.999, 172.7), (-47.601, 167.8), (-41.3, 165.999), (-41.3, 179.001), (-40.0, 179.5),
+                   (-40.0, 180.0), (-40.0, -180.0), (-43.95, -176.56), (-29.03, 167.95), (-29.25, -177.9),
+                   (-18.14, 178.44), (-54.5, 158.9), (-42.88, 147.33), (19.7, -155.5), (41.3, 174.78),
+                   (-41.3, -174.78), (float("nan"), 174.0), (-41.3, float("nan")))
+        for points, want in ((inside, sf.BUSH), (outside, sf.FOREST)):
+            lat = np.array([[p[0] for p in points]])
+            lon = np.array([[p[1] for p in points]])
+            got = sf.classify(np.full(lat.shape, 10, np.uint8), np.zeros(lat.shape), 2.0, lat, lon)
+            self.assertEqual(got[0].tolist(), [want] * len(points), points)
+        # one block over the box's line: each sample by its own position
+        lat, lon = _block(-41.3, 178.9995, 4, 40)
+        got = sf.classify(np.full(lat.shape, 10, np.uint8), np.zeros(lat.shape), 2.0, lat, lon)
+        np.testing.assert_array_equal(got, np.where(lon <= 179.0, sf.BUSH, sf.FOREST))
+        self.assertTrue((lon > 179.0).any() and (lon <= 179.0).any())
+
+    def test_a_bush_block_writes_and_sends_its_bush_mask(self):
+        """A block with bush samples writes the bush layer's mask (the last of 21) and its terrain message lists it,
+        with or without the .ter's own list ("mats"); every listed mask is on disk (terrain.lua drops all layers when
+        one is missing)."""
+        n = 32
+        lat, lon = _block(-41.2830, 174.7600, n, n)
+        classes = np.full((n, n), 10, np.uint8)
+        classes[: n // 2] = 30
+        idx = sf.classify(classes, np.zeros((n, n)), 2.0, lat, lon)
+        self.assertEqual(sorted(np.unique(idx).tolist()), [sf.GRASS, sf.BUSH])
+        with tempfile.TemporaryDirectory() as d:
+            names = sf.write_masks(idx, d, "hm_1_0_0")
+            self.assertEqual(names, sf.mask_names("hm_1_0_0"))
+            self.assertEqual(len(names), len(sf.MATERIALS))
+            bush = np.array(Image.open(os.path.join(d, names[sf.BUSH])))
+            self.assertTrue(((bush == 255) == (idx == sf.BUSH)).all())
+            _, used = sf.write_ter(d, "t.ter", np.zeros((n, n), np.uint16), idx)
+            info = {"heightmap": "hm_1_0_0.png", "zBase": 0.0, "maxHeight": 64.0, "q": 1 / 1024, "layers": names,
+                    "ter": "t.ter"}
+            for with_mats in (True, False):
+                msg = _message(dict(info, mats=used) if with_mats else info)
+                self.assertIn(f"v/{names[sf.BUSH]}", msg["layers"], with_mats)
+                self.assertIn(["bngEarthGroundBush", "DIRT"], msg["materials"], with_mats)
+                self.assertEqual(len(msg["layers"]), len(msg["materials"]))
+                for m in msg["layers"]:
+                    self.assertTrue(os.path.exists(os.path.join(d, m[2:])), m)
+
+    def test_wellington_block(self):
+        """Golden: a 32 x 32 block at 2 m in Wellington's town belt (the byte guard's corpus has no NZ place). Its heights
+        rise east: columns 0-15 at 0 and 30 deg (column 8 measures (tan 0 + tan 30) / 2 = 0.29), 16-23 at 45 deg
+        (column 16 measures (tan 30 + tan 45) / 2 = 0.79: past tan 35 = 0.70, under tan 50 = 1.19), 24-31 at 60 deg
+        (column 24 measures (tan 45 + tan 60) / 2 = 1.37, past tan 50). Rows 0-7 and 24-31 tree cover, 8-11 grassland,
+        12-15 shrubland, 16-21 built-up, 22-23 cropland (WorldCover 10, 30, 20, 50, 40), no water (no sandy shore)."""
+        n, sq = 32, 2.0
+        lat, lon = _block(-41.2830, 174.7600, n, n, sq)
+        u = np.tile(_valley(n, sq, [0.0] * 8 + [30.0] * 8 + [45.0] * 8 + [60.0] * 7), (n, 1))
+        classes = np.zeros((n, n), np.uint8)
+        trees = (slice(0, 8), slice(24, 32))
+        classes[trees[0]] = classes[trees[1]] = 10
+        classes[8:12], classes[12:16], classes[16:22], classes[22:24] = 30, 20, 50, 40
+        got = sf.classify(classes, u, sq, lat, lon)
+
+        gentle, steep, cliff = slice(0, 16), slice(16, 24), slice(24, 32)
+        want = np.full((n, n), sf.ROCK, np.uint8)      # open ground from 35 deg, everything from 50
+        for s in trees:
+            want[s, gentle] = sf.BUSH        # tree cover in NZ: the bush floor, not the forest floor
+            want[s, steep] = sf.BUSH         # 45 deg: rock elsewhere, bush in NZ (under NZ_BUSH_ROCK_DEG)
+            want[s, cliff] = sf.ROCK         # 60 deg: rock in NZ too
+        want[8:12, gentle] = sf.GRASS        # Wellington's climate (Cfb) is not arid: grass, not dry grass
+        want[12:16, gentle] = sf.DUSTY       # shrubland, as everywhere
+        lawn = sf.lawns(lat[16:22, gentle], lon[16:22, gentle])
+        want[16:22, gentle] = np.where(lawn, sf.LAWN, sf.DIRT)      # built-up: yards by the world-fixed lawn noise
+        want[22:24, gentle] = sf.CROP
+        self.assertEqual(got.dtype, np.uint8)
+        np.testing.assert_array_equal(got, want)
+        self.assertTrue(lawn.any())
+
+        # the same block in Hobart (outside the box): dev's ground, the forest floor and rock from 35 deg
+        tas = sf.classify(classes, u, sq, *_block(-42.8830, 147.3300, n, n, sq))
+        for s in trees:
+            self.assertTrue((tas[s, gentle] == sf.FOREST).all() and (tas[s, 16:] == sf.ROCK).all())
+
+        # the block's .ter lists the bush (in MATERIALS order, the level's dirt last) and its stand-in photo is olive
+        import l0roads
+        with tempfile.TemporaryDirectory() as d:
+            _, used = sf.write_ter(d, "w.ter", np.zeros((n, n), np.uint16), got)
+            _, _, names = l0roads.read_ter(os.path.join(d, "w.ter"))
+        self.assertEqual(used, [sf.GRASS, sf.DUSTY, sf.ROCK, sf.LAWN, sf.CROP, sf.BUSH, sf.DIRT])
+        self.assertEqual(names, [sf.MATERIALS[i][0] for i in used])
+        pal = l0roads.ground_palette(names, -41.283, 174.76, True)
+        self.assertEqual(pal[-2].tolist(), [62, 70, 42], "the bush floor's stand-in colour: dark olive")
+        self.assertEqual(pal[-1].tolist(), [126, 118, 102], "the level's dirt, as before")
+
+
+class ElsewhereParityTest(unittest.TestCase):
+    """Outside New Zealand the ground is what PARITY_REF makes, byte for byte (S3 of PR #1574): the land-cover
+    materials, the natural ground, the .ter, the layer fold, the stand-in photo's colours."""
+    PLACES = ((-33.87, 151.21), (-37.81, 144.96), (-42.88, 147.33), (-29.03, 167.95), (-33.9, 172.7), (-40.0, 179.5),
+              (-43.95, -176.56), (-18.14, 178.44), (-54.5, 158.9), (19.7, -155.5), (40.71, -74.0), (51.5, -0.12),
+              (35.68, 139.69), (52.52, 13.4), (36.1, -115.2), (46.0, 7.75), (-41.3, -174.78), (41.3, 174.78))
+    CLASSES = np.array([0, 10, 10, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100, 7], np.uint8)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dev = _pinned("surface")
+        cls.dev_l0 = _pinned("l0roads")
+        if cls.dev is None or cls.dev_l0 is None:
+            raise unittest.SkipTest(f"commit {PARITY_REF} not here to compare with")
+
+    def block(self, k, lat0, lon0, n=40, sq=2.0):
+        """A block of 5 x 5-sample patches of every class (shores, yards, tree cover) on slopes of 0-70 deg."""
+        rng = np.random.default_rng(1574 + k)
+        classes = np.kron(rng.choice(self.CLASSES, (n // 5, n // 5)), np.ones((5, 5), np.uint8)).astype(np.uint8)
+        angles = np.array([0.0, 0.0, 20.0, 34.0, 36.0, 45.0, 49.0, 51.0, 70.0])
+        u = _valley(n, sq, rng.choice(angles, n - 1))[None, :] + _valley(n, sq, rng.choice(angles, n - 1))[:, None]
+        return classes, u, _block(lat0, lon0, n, n, sq)
+
+    def test_classify_matches(self):
+        seen = set()
+        for k, (lat0, lon0) in enumerate(self.PLACES):
+            classes, u, (lat, lon) = self.block(k, lat0, lon0)
+            got = sf.classify(classes, u, 2.0, lat, lon)
+            want = self.dev.classify(classes, u, 2.0, lat, lon)
+            self.assertEqual(got.dtype, want.dtype)
+            np.testing.assert_array_equal(got, want, err_msg=str((lat0, lon0)))
+            self.assertFalse((got == sf.BUSH).any())
+            seen |= set(np.unique(want[classes == 10]).tolist())
+            np.testing.assert_array_equal(sf.classify(classes, u, 2.0), self.dev.classify(classes, u, 2.0))
+        self.assertLessEqual({sf.FOREST, sf.ROCK}, seen, "tree cover on gentle and steep ground")
+
+    def test_tables_ter_fold_and_colours_match(self):
+        n = len(self.dev.MATERIALS)
+        self.assertEqual(sf.MATERIALS[:n], self.dev.MATERIALS, "the persisted indices")
+        for name in ("VERGE_FROM", "SNOW_FROM", "FOLD_FROM"):
+            self.assertEqual(tuple(m for m in getattr(sf, name) if m != sf.BUSH), getattr(self.dev, name), name)
+        self.assertEqual(sf.LOOKALIKE, self.dev.LOOKALIKE)
+        import l0roads
+        self.assertEqual({k: v for k, v in l0roads.GROUND_RGB.items() if k != "bngEarthGroundBush"},
+                         self.dev_l0.GROUND_RGB)
+        names = [m for m, _ in self.dev.MATERIALS]
+        for lat, lon, known in ((51.5, -0.12, True), (36.1, -115.2, False), (-33.87, 151.21, False)):
+            np.testing.assert_array_equal(l0roads.ground_palette(names, lat, lon, known),
+                                          self.dev_l0.ground_palette(names, lat, lon, known))
+        rng = np.random.default_rng(1574)
+        for k in range(6):
+            idx = rng.integers(0, n, (64, 64)).astype(np.uint8)
+            idx[rng.random((64, 64)) < 0.6] = sf.GRASS
+            land = idx.copy()
+            np.testing.assert_array_equal(sf.fold_layers(idx.copy(), land, 1.0),
+                                          self.dev.fold_layers(idx.copy(), land, 1.0))
+            self.assertEqual(sf.used_materials(idx), self.dev.used_materials(idx))
+            with tempfile.TemporaryDirectory() as d:
+                a = sf.write_ter(d, "a.ter", np.zeros((64, 64), np.uint16), idx)
+                b = self.dev.write_ter(d, "b.ter", np.zeros((64, 64), np.uint16), idx)
+                self.assertEqual(a[1], b[1])
+                with open(os.path.join(d, "a.ter"), "rb") as fa, open(os.path.join(d, "b.ter"), "rb") as fb:
+                    self.assertEqual(fa.read(), fb.read())
+
+    def test_masks_and_message_match(self):
+        """A block with no bush writes PARITY_REF's 20 masks, the same bytes, and sends the same terrain message, with
+        the .ter's own list ("mats") and without it (the message's fallback lists every mask written)."""
+        n = len(self.dev.MATERIALS)
+        rng = np.random.default_rng(1574)
+        for k in range(4):
+            idx = rng.integers(0, n, (64, 64)).astype(np.uint8)
+            idx[rng.random((64, 64)) < 0.5] = sf.GRASS
+            with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+                got = sf.write_masks(idx, a, "hm_1_0_0", south_first=bool(k % 2))
+                want = self.dev.write_masks(idx, b, "hm_1_0_0", south_first=bool(k % 2))
+                self.assertEqual(got, want)
+                self.assertEqual(_mask_files(a), _mask_files(b))
+                _, used = sf.write_ter(a, "t.ter", np.zeros((64, 64), np.uint16), idx)
+            info = {"heightmap": "hm_1_0_0.png", "zBase": 0.0, "maxHeight": 64.0, "q": 1 / 1024, "ter": "t.ter"}
+            for extra in ({"mats": used}, {}):
+                self.assertEqual(_message(dict(info, layers=got, **extra)),
+                                 _message(dict(info, layers=want, **extra), self.dev.MATERIALS), extra)
+
+    def test_natural_ground_matches(self):
+        """paint_natural (a glacier over loose ground, a meadow and the forest floor; a bare-rock polygon) as
+        PARITY_REF paints it, at every place: its surface.py with its natural.py (pinned too: Codex r1 P3 on S3)."""
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from unittest import mock
+        import natural
+        from test_natural import feats
+        dev_natural = _pinned("natural")
+        self.assertIsNotNone(dev_natural)
+        for lat0, lon0 in self.PLACES:
+            lat, lon = np.meshgrid(np.linspace(lat0 + 0.001, lat0, 101), np.linspace(lon0, lon0 + 0.001, 101),
+                                   indexing="ij")
+            idx = np.full(lat.shape, sf.LOOSE, np.uint8)
+            idx[:12, :] = sf.GRASS
+            idx[:, 85:] = sf.FOREST
+
+            def box(s, w, n_, e):
+                return [(lon0 + w, lat0 + s), (lon0 + w, lat0 + n_), (lon0 + e, lat0 + n_), (lon0 + e, lat0 + s),
+                        (lon0 + w, lat0 + s)]
+            f = feats(3, [box(0.0006, 0.0006, 0.00099, 0.00099), box(0.0, 0.0002, 0.00099, 0.0004)],
+                      ["glacier", "bare_rock"], [{}, {}], [None, None])
+            with mock.patch.multiple(natural, GROUND=True, CLIFFS=False):
+                got = sf.paint_natural(idx.copy(), lat, lon, [f])
+            with mock.patch.multiple(dev_natural, GROUND=True, CLIFFS=False), \
+                    mock.patch.dict(sys.modules, {"natural": dev_natural}):     # (its `import natural`)
+                want = self.dev.paint_natural(idx.copy(), lat, lon, [f])
+            np.testing.assert_array_equal(got, want, err_msg=str((lat0, lon0)))
+            self.assertTrue((want == sf.SNOW).any() and (want[:, 85:] == sf.FOREST).all(), (lat0, lon0))
+
+
+class RollbackTest(unittest.TestCase):
+    """Going back to PARITY_REF's code on the same cache (Codex r1 P2 on S3): a terrain block kept with the bush layer
+    (MATERIALS index 20) cannot be written by the older code (its write_ter indexes 20 materials), so the older code
+    must not take it as a stand-in (BNE_STALE_REVISIT's stale lookup: blockcache.Build.stale_hit asks
+    revisit.readable(gen, "block"), the block read format of the generation that kept it)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dev = _pinned("surface")
+        cls.dev_rv = _pinned("revisit")
+        if cls.dev is None or cls.dev_rv is None:
+            raise unittest.SkipTest(f"commit {PARITY_REF} not here to compare with")
+
+    def nz_block(self, n=64):
+        lat, lon = _block(-41.2830, 174.7600, n, n)
+        return sf.classify(np.full((n, n), 10, np.uint8), np.zeros((n, n)), 2.0, lat, lon)
+
+    def test_the_older_code_cannot_write_a_bush_block(self):
+        """The witness: the older code's .ter of an NZ forest block raises (the reason it must not read one)."""
+        idx = self.nz_block()
+        self.assertEqual(sf.used_materials(idx), [sf.BUSH])
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(IndexError):
+                self.dev.write_ter(d, "nz.ter", np.zeros(idx.shape, np.uint16), idx)
+
+    def test_the_older_code_does_not_read_our_blocks(self):
+        import revisit
+        ours = {"read": revisit.generation()["read"]}   # (with its isolation epoch: tq557 iso-F)
+        self.assertTrue(revisit.readable(ours, "block"))
+        self.assertGreater(revisit.READ_FORMAT["block"], self.dev_rv.READ_FORMAT["block"])
+        self.assertFalse(self.dev_rv.readable(ours, "block"), "the older code's stale lookup refuses our blocks")
+        theirs = {"read": dict(self.dev_rv.READ_FORMAT, mod=revisit.mod_version())}
+        self.assertFalse(revisit.readable(theirs, "block"), "and ours theirs (the opt-in stale path: once)")
+        for kind in set(revisit.READ_FORMAT) - {"block"}:
+            self.assertEqual(revisit.READ_FORMAT[kind], self.dev_rv.READ_FORMAT[kind], kind)
 
 
 class CompactTerTest(unittest.TestCase):
@@ -399,7 +826,7 @@ class ServerSurfaceTest(unittest.TestCase):
     class NorthGrass:
         def classes(self, lat, lon):
             lat = np.asarray(lat)
-            return np.where(lat > LAT, 30, 40).astype(np.uint8), True
+            return np.where(lat > LAT, 30, 0).astype(np.uint8), True     # (0: no data, the dirt)
 
         def block_classes(self, frame, cx, cy, lat, lon):
             return self.classes(lat, lon)
@@ -441,7 +868,7 @@ class ServerSurfaceTest(unittest.TestCase):
         import blockworker
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        st = blockworker._State(tmp.name, True, False, False, False, True, gas_stations=True)
+        st = blockworker._State(tmp.name, True, False, False, False, True, airports=False, gas_stations=True)
         self.assertTrue(st.surface.gas_pads)
         old, blockworker._s = getattr(blockworker, "_s", None), st
         try:                            # (the server's pads for the block, taken in: build / base_photo fuel_pads)
@@ -452,7 +879,7 @@ class ServerSurfaceTest(unittest.TestCase):
         finally:
             blockworker._s = old
         st.surface.close()
-        st = blockworker._State(tmp.name, True, False, False, False, True)
+        st = blockworker._State(tmp.name, True, False, False, False, True, airports=False)
         self.assertFalse(st.surface.gas_pads)
         st.surface.close()
 
@@ -460,7 +887,7 @@ class ServerSurfaceTest(unittest.TestCase):
         s = self.make(surface=self.NorthGrass())
         a = s.new_anchor(LAT, LON)
         info = s.make_heightmap(a, 0.0, 0.0, None)
-        self.assertEqual(info["layers"], sf.mask_names(s.hm_name((a.id, 0.0, 0.0))[:-4]))
+        self.assertEqual(info["layers"], sf.mask_names(info["heightmap"][:-4])[:sf.BUSH], "no bush: no bush mask")
         self.assertTrue(info["surfaceComplete"])
         grass = np.array(Image.open(os.path.join(s.out_dir, info["layers"][sf.GRASS])))
         dirt = np.array(Image.open(os.path.join(s.out_dir, info["layers"][sf.DIRT])))
@@ -475,6 +902,74 @@ class ServerSurfaceTest(unittest.TestCase):
         self.assertEqual(msg["layers"], [f"{s.vfs_dir}/{info['layers'][i]}" for i in (sf.GRASS, sf.DIRT)])
         self.assertEqual(msg["materials"], [list(sf.MATERIALS[i]) for i in (sf.GRASS, sf.DIRT)])
 
+    def test_late_provisional_cannot_replace_graded_files(self):
+        import asyncio
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        started, release = threading.Event(), threading.Event()
+        provisional = threading.local()
+
+        class Surface(self.NorthGrass):
+            def classes(self, lat, lon):
+                classes, ready = super().classes(lat, lon)
+                return (classes[::-1] if getattr(provisional, "active", False) else classes), ready
+
+        s = self.make(surface=Surface())
+        a = s.new_anchor(LAT, LON)
+        key = (a.id, 128., 0.)
+        s.anchor_q(a)
+        sample = s.dem.sample
+
+        def heights(*args):
+            z = sample(*args)
+            if getattr(provisional, "active", False):
+                started.set()
+                if not release.wait(30):
+                    raise TimeoutError("graded worker never released provisional")
+                return z + 1
+            return z
+        s.dem.sample = heights
+
+        def stand_in():
+            provisional.active = True
+            return s.make_provisional_follow(a, *key[1:])
+
+        c = earthd.Connection.__new__(earthd.Connection)
+        c.s = s
+
+        def files(msg):
+            names = [msg["heightmap"], msg["ter"], *msg["layers"]]
+            return {n: Path(s.out_dir, os.path.basename(n)).read_bytes() for n in names}
+
+        with ThreadPoolExecutor(1) as pool:
+            late = pool.submit(stand_in)
+            try:
+                self.assertTrue(started.wait(30))
+                graded = asyncio.run(s.terrain(a, *key[1:]))
+                first = files(c.terrain_msg(key, graded))
+            finally:
+                release.set()
+            stand = files(c.terrain_msg(key, late.result()))
+        asyncio.run(s.terrain(a, 256., 0.))
+        returned = asyncio.run(s.terrain(a, *key[1:]))
+        again = files(c.terrain_msg(key, returned))
+        self.assertEqual([n for n in first if first[n] != again[n]], [], "graded files changed on return")
+        with Image.open(os.path.join(s.out_dir, returned["heightmap"])) as im:
+            png = np.asarray(im)[::-1]
+        with open(os.path.join(s.out_dir, returned["ter"]), "rb") as terrain:
+            version, size = struct.unpack("<BI", terrain.read(5))
+            self.assertEqual((version, size), (heightmap.TER_VERSION, png.shape[0]))
+            native = np.frombuffer(terrain.read(size * size * 2), "<u2").reshape(size, size)
+            materials = np.frombuffer(terrain.read(size * size), np.uint8).reshape(size, size)
+        np.testing.assert_array_equal(native, png)
+        solid = materials != heightmap.TER_HOLE  # the terrain cuts holes after the import masks are painted
+        for slot, material in enumerate(returned["mats"]):
+            with Image.open(os.path.join(s.out_dir, returned["layers"][material])) as mask:
+                np.testing.assert_array_equal(np.asarray(mask)[::-1][solid], (materials[solid] == slot) * 255)
+        self.assertTrue(first.keys().isdisjoint(stand), "each build owns all its files")
+
     def test_default_server_sends_no_layers(self):
         s = self.make()
         a = s.new_anchor(LAT, LON)
@@ -485,9 +980,11 @@ class ServerSurfaceTest(unittest.TestCase):
         self.assertNotIn("layers", conn.terrain_msg((a.id, 0.0, 0.0), info))
 
     def test_cli_flag(self):
-        with open(earthd.__file__) as f:
-            src = f.read()
-        self.assertIn('ap.add_argument("--surface", choices=("on", "off"), default="on"', src)
+        # (earthd.main parses with earthargs.build_parser(parser_spec(), home): test_earthargs checks that)
+        import earthargs
+        ap = earthargs.build_parser(earthd.parser_spec(), "/home/x")
+        act = next(a for a in ap._actions if "--surface" in a.option_strings)
+        self.assertEqual((act.default, tuple(act.choices)), ("on", ("on", "off")))
 
 
 class LotTest(unittest.TestCase):
@@ -760,6 +1257,33 @@ class RoadToneTest(unittest.TestCase):
                                delta=1.5)
         self.assertLess(painted((96, 96, 100), "concrete"), 125.0, "tagged concrete under a dark overlay: the photo's")
 
+    def test_green_cast_held_to_the_margin(self):
+        """tq340: a paved or concrete road in a green-cast aerial (an olive pavement such as (110, 112, 101), seen in
+        green-cast aerial imagery) is painted near grey (G - min(R, B) at most the kind's
+        margin, PHOTO_ROAD_TONE's tenth column); a neutral or warm asphalt keeps its tone; a dirt road its brown."""
+        import fast
+        cols = np.array([sf.PHOTO_ROAD_RGBA[k] for k in sf.PHOTO_ROAD_RGBA], np.float32)
+        tone = np.array([sf.PHOTO_ROAD_TONE[k] for k in sf.PHOTO_ROAD_RGBA], np.float32)
+        self.assertEqual(tone.shape[1], 10)
+        segs = np.array([[0.0, 100.0, 200.0, 100.0]])
+        kinds = list(sf.PHOTO_ROAD_RGBA)
+
+        def painted(road_rgb, kind):
+            rgb = np.full((200, 200, 3), (60, 110, 50), np.uint8)
+            rgb[80:120, :] = road_rgb
+            out = fast._ef.paint_lines_toned(rgb, segs, np.array([18.0]), np.array([kinds.index(kind)], np.uint8),
+                                             cols, tone, 12, sf.PHOTO_TONE_SAMPLE_LUMA, sf.PHOTO_TONE_SAMPLE_SAT,
+                                             sf.PHOTO_TONE_GREEN)
+            return np.median(out[90:110, 20:180].reshape(-1, 3).astype(float), axis=0)
+        for kind in ("paved", "concrete"):
+            for road in ((110, 112, 101), (142, 143, 129), (190, 189, 173)):
+                r, g, b = painted(road, kind)
+                self.assertLessEqual(g - min(r, b), sf.PHOTO_ROAD_TONE[kind][9] + 2.0, f"{kind} {road}: {r, g, b}")
+        r, g, b = painted((120, 116, 108), "paved")
+        self.assertGreater(r, g, "warm asphalt keeps its warmth")
+        r, g, b = painted((112, 98, 76), "dirt")
+        self.assertGreater(g - b, 12.0, "dirt keeps its brown")
+
 
 def plazas_mod():
     import plazas
@@ -881,7 +1405,7 @@ class FuelPadTest(unittest.TestCase):
 
 
 class FieldTest(unittest.TestCase):
-    def test_farmland_is_dirt(self):
+    def test_farmland_is_crop_soil(self):
         lat0, lon0 = 40.0, -76.0
         lat = lat0 + np.arange(50)[:, None] * 2e-5 + np.zeros((1, 50))
         lon = lon0 + np.arange(50)[None, :] * 2.6e-5 + np.zeros((50, 1))
@@ -900,7 +1424,7 @@ class FieldTest(unittest.TestCase):
                 return [[ring]]
         idx = np.full((50, 50), sf.GRASS, np.uint8)
         out = sf.paint_fields(idx, lat, lon, [Fields()])
-        self.assertEqual(out[15, 15], sf.DIRT)
+        self.assertEqual(out[15, 15], sf.CROP)
         self.assertEqual(out[40, 40], sf.GRASS)
         self.assertTrue(np.array_equal(idx, np.full((50, 50), sf.GRASS, np.uint8)))
 

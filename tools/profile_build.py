@@ -12,6 +12,10 @@ import pstats
 import queue
 import sys
 import time
+try:        # (first: numpy's AVX-512 kernels held back before anything imports numpy, tools/npyfirst.py)
+    import npyfirst  # noqa: E402,F401
+except ImportError:     # (loaded by its path into another process, a test: that process's entry point guards)
+    pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
@@ -31,7 +35,7 @@ def main():
     lat, lon = (float(v) for v in a.at.split(","))
 
     import blockworker
-    blockworker.init(a.cache_dir, True, True, True, True, True, queue.Queue(), 30, True, True)
+    blockworker.init(a.cache_dir, True, True, True, True, True, queue.Queue(), 30, blockworker.AIRPORTS_POINTER, True)
     import earthd
     import geodesy
     import dem as demmod

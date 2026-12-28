@@ -25,6 +25,10 @@ import re
 import shutil
 import subprocess
 import sys
+try:        # (first: numpy's AVX-512 kernels held back before anything imports numpy, tools/npyfirst.py)
+    import npyfirst  # noqa: E402,F401
+except ImportError:     # (loaded by its path into another process, a test: that process's entry point guards)
+    pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "BeamNG.Earth"
@@ -34,10 +38,25 @@ SEP = ";" if IS_WIN else ":"
 
 
 def _overture_release():
-    """overture.RELEASE, read from the source (the build script does not import the server)."""
+    """overturepick.RELEASE (overture.RELEASE), read from the source (the build script does not import the server)."""
     import re
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "overture.py"), encoding="utf-8") as f:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "overturepick.py"), encoding="utf-8") as f:
         return re.search(r'^RELEASE = "([^"]+)"', f.read(), re.M).group(1)
+
+
+def _stac_bundles():
+    """server/overture_stac_<release>.json.gz of the pinned release and of every newer one in the tree (sorted)."""
+    import glob
+    import re
+    pinned = _overture_release()
+    out = []
+    for f in sorted(glob.glob(os.path.join(ROOT, "server", "overture_stac_*.json.gz"))):
+        m = re.fullmatch(r"overture_stac_(\d{4}-\d{2}-\d{2}\.\d+)\.json\.gz", os.path.basename(f))
+        if m and tuple(map(int, re.split(r"[-.]", m.group(1)))) >= tuple(map(int, re.split(r"[-.]", pinned))):
+            out.append(f)
+    if f"overture_stac_{pinned}.json.gz" not in [os.path.basename(f) for f in out]:
+        sys.exit(f"missing: server/overture_stac_{pinned}.json.gz")
+    return out
 
 
 def version():
@@ -154,22 +173,31 @@ def pyinstaller(work, ico, onefile, ver=None, boot=None):
            # (the mod's DDS textures' lossless sources: modtextures.py makes the DDS at install)
            "--add-data", f"{os.path.join(ROOT, 'mod', 'texture_sources')}{SEP}mod/texture_sources",
            "--hidden-import", "modtextures",
+           "--hidden-import", "cliffstock",
+           "--hidden-import", "clifftextures",
            "--add-data", f"{os.path.join(ROOT, 'VERSION')}{SEP}.",
            "--add-data", f"{os.path.join(ROOT, 'LICENSE')}{SEP}.",
            "--add-data", f"{os.path.join(ROOT, 'CREDITS.md')}{SEP}.",
-           "--add-data", f"{os.path.join(ROOT, 'docs', 'SHARED_WORLD.md')}{SEP}docs",
            "--add-data", f"{os.path.join(ROOT, 'docs', 'RELAUNCH_TROUBLESHOOTING.md')}{SEP}docs",
            "--add-data", f"{os.path.join(ROOT, 'docs', 'STABILITY_VALIDATION.md')}{SEP}docs",
            "--add-data", f"{os.path.join(server, 'bridges_us.npz')}{SEP}.",     # (bridgetypes.DB_PATH: beside the modules)
            "--add-data", f"{os.path.join(server, 'bridges_wd.npz')}{SEP}.",     # (bridgetypes.WD_PATH)
            "--add-data", f"{os.path.join(server, 'koppen_1991_2020_0p1.png')}{SEP}.",  # (climate.PATH)
+           # (PR #1545's species maps: shipped, nothing reads them yet; a CCI map joins leaftype.PATHS and here once built)
+           "--add-data", f"{os.path.join(server, 'ecoregions_2017_0p05.png')}{SEP}.",  # (ecoregion.PATH)
+           "--add-data", f"{os.path.join(server, 'ecoregions_2017.json')}{SEP}.",  # (ecoregion.META_PATH)
+           "--add-data", f"{os.path.join(server, 'leaftype_2019.png')}{SEP}.",  # (leaftype.PATH, leaftype.PATHS)
+           "--add-data", f"{os.path.join(server, 'treegenus_2020.npz')}{SEP}.",  # (treegenus.PATH)
            "--add-data", f"{os.path.join(server, 'oil_wells.npz')}{SEP}.",  # (oilwells.PATH)
            "--add-data", f"{os.path.join(server, 'wind_turbine_phase1.json')}{SEP}.",  # (windturbines.DATA_PATH)
            "--add-data", f"{os.path.join(server, 'wind_turbines.npz')}{SEP}.",  # (windturbines.INDEX_PATH)
            "--add-data", f"{os.path.join(server, 'wind_turbines.provenance.json')}{SEP}.",
            "--add-data", f"{os.path.join(server, 'refineries.npz')}{SEP}.",  # (industry.PATH)
-           # (overture.BUNDLED: the pinned release's STAC index, tools/build_stac_index.py)
-           "--add-data", f"{os.path.join(server, 'overture_stac_' + _overture_release() + '.json.gz')}{SEP}.",
+           "--add-data", f"{os.path.join(server, 'power_plants.npz')}{SEP}.",  # (powerplants.PATH)
+           "--add-data", f"{os.path.join(server, 'power_plants.provenance.json')}{SEP}.",
+           # (overture.BUNDLED: the pinned release's STAC index, tools/build_stac_index.py) and the newer releases' the
+           # switch file may move players to (a release read from its shipped file asks STAC for no file list)
+           *[a for f in _stac_bundles() for a in ("--add-data", f"{f}{SEP}.")],
            "--add-data", f"{os.path.join(server, 'lidarbc_index.json.gz')}{SEP}.",     # (lidarbc.INDEX_PATH)
            "--add-data", f"{os.path.join(server, 'lidarbc_dsm_index.json.gz')}{SEP}.",     # (lidarbc.DSM_INDEX_PATH)
            "--add-data", f"{os.path.join(server, 'lidarbc_ortho_index.json.gz')}{SEP}.",     # (bcortho.INDEX_PATH)
@@ -180,15 +208,21 @@ def pyinstaller(work, ico, onefile, ver=None, boot=None):
            "--add-data", f"{os.path.join(server, 'sign_states.geojson')}{SEP}.",
            # server/data/ (billboardsource.PATH: the mapped billboards; missing from 1.8.0's exe, a warning per worker)
            "--add-data", f"{os.path.join(server, 'data')}{SEP}data",
+           "--add-data", f"{os.path.join(server, 'elevation_sources.json')}{SEP}.",
            "--add-data", f"{os.path.join(server, 'mile_markers_us.json')}{SEP}.",
            "--add-data", f"{os.path.join(server, 'ky_interstate_medians.json')}{SEP}.",
            # threedmr.position_fix's offline table (probe/position_audit.json's own OSM-measured corrections)
            "--add-data", f"{os.path.join(server, 'threedmr_position_fixes.json')}{SEP}."]
-    # the sources' fingerprint (peerwork.code_id: compute-sharing helpers build only for the same code)
+    # Cliff geometry inputs are read beside the server modules, including in a frozen app.
+    for name in ("cliff_height.png", "cliff_cut_height.png", "cliff_arid_cut_height.png",
+                 "cliff_canyon_height.png", "cliff_transition_means.json"):
+        cmd += ["--add-data", f"{os.path.join(server, name)}{SEP}."]
+    # every server source's fingerprint (blockcache._code_id: earthd's own copy of the block build is in no revisit
+    # closure)
     sys.path.insert(0, server)
-    import peerwork
+    import revisit
     with open(os.path.join(work, "CODE_ID"), "w", encoding="ascii") as f:
-        f.write(peerwork.source_id(server))
+        f.write(revisit.all_source_id(server))
     cmd += ["--add-data", f"{os.path.join(work, 'CODE_ID')}{SEP}."]
     # (the revisit cache's own fingerprint: only the modules its items are made with, revisit.source_id; an update of
     # the rest keeps every place's cache)
@@ -196,6 +230,15 @@ def pyinstaller(work, ico, onefile, ver=None, boot=None):
     with open(os.path.join(work, "REVISIT_ID"), "w", encoding="ascii") as f:
         f.write(revisit.source_id(server))
     cmd += ["--add-data", f"{os.path.join(work, 'REVISIT_ID')}{SEP}."]
+    # the AVX-512 targets of the numpy this app bundles (npyguard: held back on an AVX-512 CPU), from that numpy
+    # itself; the release workflow then runs the built executable's --check-numpy (numpy imports with them, -W error)
+    import json
+    import npyguard
+    names = npyguard.dispatch_names()
+    import importlib.metadata
+    with open(os.path.join(work, npyguard.FROZEN_FILE), "w", encoding="utf-8") as f:
+        json.dump({"numpy": importlib.metadata.version("numpy"), "names": list(names)}, f)
+    cmd += ["--add-data", f"{os.path.join(work, npyguard.FROZEN_FILE)}{SEP}."]
     cmd += ["--onefile"] if onefile else ["--onedir"]
     if IS_WIN:
         vf, mf = version_files(work, ver)
@@ -209,9 +252,45 @@ def pyinstaller(work, ico, onefile, ver=None, boot=None):
     gc = os.path.join(ROOT, "tools", "gcpatch", "build", "libbngearth_gcpatch.so")
     if not IS_WIN and os.path.isfile(gc):
         cmd += ["--add-binary", f"{gc}{SEP}gcpatch"]
+    # the live weather sounds' synth (tools/build_weathersynth.py; signed by the release workflow before this), next to
+    # the modules where server/liveaudio.py looks (sys._MEIPASS). Linux: copied in after PyInstaller (bundle_weathersynth)
+    if IS_WIN and os.path.isfile(WEATHERSYNTH):
+        cmd += ["--add-binary", f"{WEATHERSYNTH}{SEP}."]
+    # its thunder grain bank beside it (the release workflow's one pack for both platforms; weathersynth looks next to
+    # itself). Data, not a binary: PyInstaller copies it as it is
+    if IS_WIN and os.path.isfile(GRAIN_BANK):
+        cmd += ["--add-data", f"{GRAIN_BANK}{SEP}."]
+    # and the recorded rain / wind texture bank (`weathersynth texbank-pack`, the same job)
+    if IS_WIN and os.path.isfile(TEX_BANK):
+        cmd += ["--add-data", f"{TEX_BANK}{SEP}."]
     cmd.append(os.path.join(ROOT, "launcher.py"))
     subprocess.run(cmd, check=True, cwd=ROOT)
     return os.path.join(work, "dist")
+
+
+WEATHERSYNTH = os.path.join(ROOT, "build", "weathersynth", "weathersynth.exe" if IS_WIN else "weathersynth")
+# the thunder grain bank (`weathersynth grainbank-pack`; the release workflow's grains job packs it once)
+GRAIN_BANK = os.path.join(ROOT, "build", "weathersynth", "thunder_grains.bin")
+# the recorded rain / wind texture bank (`weathersynth texbank-pack`; packed in the same job)
+TEX_BANK = os.path.join(ROOT, "build", "weathersynth", "tex_bank.bin")
+
+
+def bundle_weathersynth(dist):
+    """Linux: the synth into the one-folder app's module folder (sys._MEIPASS: _internal), copied as it is. Not through
+    PyInstaller's --add-binary: its dependency scan would bundle the build machine's libasound.so.2, whose compiled-in
+    plugin path (Ubuntu's) misses the player's PipeWire / PulseAudio ALSA plugins on other distributions (SteamOS,
+    Arch): the synth must load the system's own."""
+    base = os.path.join(dist, NAME)
+    internal = os.path.join(base, "_internal")
+    folder = internal if os.path.isdir(internal) else base
+    dst = os.path.join(folder, "weathersynth")
+    shutil.copy2(WEATHERSYNTH, dst)
+    os.chmod(dst, 0o755)
+    if os.path.isfile(GRAIN_BANK):
+        shutil.copy2(GRAIN_BANK, os.path.join(folder, "thunder_grains.bin"))
+    if os.path.isfile(TEX_BANK):
+        shutil.copy2(TEX_BANK, os.path.join(folder, "tex_bank.bin"))
+    return dst
 
 
 def appimage(dist, png, out, tool):
@@ -252,6 +331,8 @@ def main():
                     help="Windows: PyInstaller's prebuilt bootloader even when tools/build_bootloader.py made one")
     ap.add_argument("--require-own-bootloader", action="store_true",
                     help="Windows: stop when tools/build_bootloader.py has not made one (CI)")
+    ap.add_argument("--require-weathersynth", action="store_true",
+                    help="stop when tools/build_weathersynth.py has not made the live weather sounds' synth (CI)")
     a = ap.parse_args()
     work = os.path.join(ROOT, "build", "app")
     shutil.rmtree(work, ignore_errors=True)
@@ -259,6 +340,18 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     png, ico = make_icons(work)
     ver = version()
+    if not os.path.isfile(WEATHERSYNTH):
+        if a.require_weathersynth:
+            sys.exit(f"no {WEATHERSYNTH}: run tools/build_weathersynth.py")
+        print("WARNING: no live weather sounds' synth (tools/build_weathersynth.py): the Live setting falls back")
+    if not os.path.isfile(GRAIN_BANK):
+        if a.require_weathersynth:
+            sys.exit(f"no {GRAIN_BANK}: run `weathersynth grainbank-pack --out {GRAIN_BANK}` in native/weathersynth")
+        print("WARNING: no thunder grain bank: the live thunder falls back to the procedural model")
+    if not os.path.isfile(TEX_BANK):
+        if a.require_weathersynth:
+            sys.exit(f"no {TEX_BANK}: run `weathersynth texbank-pack --out {TEX_BANK}` in native/weathersynth")
+        print("WARNING: no texture bank: the Recorded rain plays from the mod's files, not live")
     if IS_WIN:
         boot = None if a.stock_bootloader else own_bootloader()
         if boot:
@@ -273,6 +366,8 @@ def main():
         shutil.copyfile(os.path.join(dist, NAME + ".exe"), out)
     else:
         dist = pyinstaller(work, ico, onefile=False)
+        if os.path.isfile(WEATHERSYNTH):
+            print(f"bundled {bundle_weathersynth(dist)}")
         out = os.path.join(a.out, f"{NAME}-{ver}-x86_64.AppImage")
         appimage(dist, png, out, a.appimagetool)
     print(f"built {out} ({os.path.getsize(out) / 1e6:.0f} MB)")

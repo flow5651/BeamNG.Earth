@@ -53,12 +53,18 @@ For the OpenStreetMap keys read by the server and weekly data builders, see the
 | BeamNG.Earth's own lidar road heights (from the USGS 3DEP point clouds, public domain) | `tiles.tgforever.net` | In the US, the bridge deck and approach heights from the 3DEP lidar (the next row), measured once by the project's builder for popular places: a few small files per place instead of the point clouds. Only while the project's switch file (cdn.json in BeamNG.Earth-data) turns it on, and only where they were measured along the same map lines and on the same ground heights as yours. | The point clouds below, as before. | named |
 | USGS 3DEP lidar point clouds | `s3-us-west-2.amazonaws.com` | In the US, the real height of bridge decks, measured along each bridge from the lidar points (about 13 MB per map cell full of bridges, once). Off with `BNE_LIDAR_DECKS=off`. | Bridge decks get the estimated heights. | optional |
 | NVDB (Statens vegvesen) | `nvdbapiles.atlas.vegvesen.no` | In Norway, the measured heights of bridges and tunnels (and roads where the terrain is coarse). Off with `BNE_ROADZ=off`. | Estimated heights. | optional |
+| swissTLM3D (swisstopo) | `BNGE_ROADZ_TLM_URL` (cells cut by `tools/build_swisstlm.py`; none by default) | In Switzerland and Liechtenstein, the measured heights of bridges and tunnels (and roads where the terrain is coarse). Off with `BNE_ROADZ_TLM=off`. | Estimated heights. | optional |
 | Hong Kong road network and LiDAR index (CSDI Portal) | `portal.csdi.gov.hk` | In Hong Kong, the Transport Department's road centrelines (which are bridges, at which level, and tunnels) and the index of the CEDD 2020 LiDAR sheets, a few requests per map cell, kept on disk. Off with `BNE_ROADZ_HK=off`. | Estimated heights. | optional |
 | Hong Kong LiDAR 2020 (CEDD, CSDI bulk data) | `bulkdata.csdi.gov.hk` | In Hong Kong, the measured heights of bridges (the 0.5 m surface model) and of roads and the near terrain (the 0.5 m terrain model). A 750 x 600 m sheet is a 5-6 MB zip that cannot be read in parts: a dense map cell downloads 15-30 sheets, about 170 MB the first time, kept in a folder capped at 4 GB (`BNE_HK_SHEETS_MB`; one Sha Tin place reads about 240 sheets, 1.3 GB, for its road heights, and with the terrain about 100 sheets, 0.5 GB, more) for the neighbouring cells. The downloads run in the background: a place's heights stay estimated, and its terrain Mapterhorn's, until its sheets are on disk, then measured from the next visit. Off with `BNE_ROADZ_HK=off` (road heights) and `BNE_HKDTM=off` (terrain). | Estimated heights; Mapterhorn's terrain. | optional |
 | 3DBAG (TU Delft 3D geoinformation, 3DGI) | `data.3dbag.nl` | In the Netherlands, each building's measured roof shape, heights and ridge direction (the WFS layer BAG3D:lod22, a request per 250 m square, kept on disk). Off with `BNE_3DBAG=off`. | Predicted roofs. | optional |
 | IGN BD TOPO roads | `data.geopf.fr` (WFS) | In France, the measured heights of bridges and tunnels (and roads where the terrain is coarse). Off with `BNE_ROADZ=off`. | Estimated heights. | optional |
 | IGN BD TOPO buildings | `data.geopf.fr` (WFS) | In France, the measured height, roof rise, storeys, wall and roof materials and use of each building, joined to the map's outlines (about 0.1-0.6 MB per map cell, once; kept as ~20-100 KB). Off with `BNE_BDTOPO=off`. | Heights, roofs and materials are predicted, as everywhere else. | optional |
 | LidarBC (Province of British Columbia) | `nrs.objectstore.gov.bc.ca` | British Columbia's 10-15 cm aerial photos (around Vancouver and Victoria); opt-in, its lidar terrain and measured tree heights. | Those places get the next photo source. | optional |
+
+The bundled z12 class map for Mapterhorn `0.0.13` was built in index-only mode from Mapterhorn's coverage index
+downloaded on 2026-11-30. The index SHA-256 is `b21777a5dd56af562fae1bc9fc965dd87f8b9aea081f16ee92e8849ea4163061`.
+The download ETag is unavailable. The bundled `class12.bin` SHA-256 is
+`13d9af370da8bbb0fa800ef391134166e7c4c110f22cdfce0b975c1360c498a1`. [Class map provenance](server/data/class12.NOTICE.md)
 
 ## Aerial and satellite photos (what the ground looks like)
 
@@ -73,9 +79,9 @@ national photos, then worldwide satellite photos. If one does not answer, the ne
 | USGS / USDA NAIP aerial photos (Map services and data available from U.S. Geological Survey, National Geospatial Program) | `imagery.nationalmap.gov` | the lower 48 US states, 30-60 cm per pixel, near you | Coarser photos meanwhile. | named |
 | USDA NAIP aerial photos (second source) | `apps.geo.fpac.usda.gov` | the same photos, from the US Department of Agriculture | Coarser photos meanwhile. | named |
 | USGS The National Map photos (Map services and data available from U.S. Geological Survey, National Geospatial Program) | `basemap.nationalmap.gov` | the US, the middle distance and the distant land | Sentinel-2 satellite photos meanwhile. | named |
-| BeamNG.Earth's own tile host (Sentinel-2, ESA WorldCover 2021 composite, CC BY 4.0) | `tiles.tgforever.net` | the whole land to ~40 m per pixel, the distant land; packs of 64 tiles a request (Cloudflare R2). Only while the project's switch file (cdn.json in BeamNG.Earth-data) turns it on. | The sources below, as before. | named |
+| BeamNG.Earth's own tile host (Sentinel-2, ESA WorldCover 2021 composite, CC BY 4.0) | `tiles.tgforever.net` | the whole land to ~20 m per pixel (zoom 13): the distant land, and enlarged the near ground outside the US and the regions above; the 3D map's globe; the world map. Packs of 64 tiles a request (Cloudflare R2). Only while the project's switch file (cdn.json in BeamNG.Earth-data) turns it on. | EOX's 2016 mosaic below, as before. | named |
 | Yandex Maps satellite photos | `sat01.maps.yandex.net` | the whole world, and the near ground where no national service covers it; detailed in Russia and the CIS, up to ~0.3 m per pixel. Its tiles are in Yandex's own elliptical Mercator; the server reprojects them into its Web-Mercator grid. | Sentinel-2 satellite photos meanwhile. | named |
-| Sentinel-2 cloudless (EOX) | `tiles.maps.eox.at` | the whole world, 10 m per pixel; the distant land everywhere and the near ground outside the regions above. Also the world map's base layers. | New ground outside the regions above may stay plain (the land cover's colours). | named |
+| Sentinel-2 cloudless 2016 (EOX, CC BY 4.0) | `tiles.maps.eox.at` | the whole world, 10 m per pixel: the open sea, the ice past the packs, and everything when the tile host is off. Also the world map's base layers (Terrain Light, Overlay). EOX's 2018+ mosaics are CC BY-NC-SA and not used (the 2023 one was, until 2026-11-23). | New ground outside the regions above may stay plain (the land cover's colours). | named |
 
 Regional services, each used only inside its own area:
 Connecticut (`cteco.uconn.edu`), Massachusetts (`tiles.arcgis.com`), Washington DC (`imagery.dcgis.dc.gov`),
@@ -118,12 +124,28 @@ Baden-Wurttemberg (`owsproxy.lgl-bw.de`), Lower Saxony (`opendata.lgln.niedersac
 | Source | Address | What it does | What is sent | If it does not answer | Status line |
 |---|---|---|---|---|---|
 | NASA GIBS (VIIRS true colour) | `gibs.earthdata.nasa.gov` | The clouds you see from space: the latest satellite day round the point under you, only while the camera is far above the clouds. | Which map tiles round your position (no other data). | No clouds from orbit until it answers. | optional |
-| Open-Meteo | `api.open-meteo.com` | Real weather (clouds, rain, snow, wind, fog) and the local time zone. | The position you are at. | The weather stays as it is. | optional |
+| Open-Meteo | `api.open-meteo.com` | Real weather (clouds, rain, snow, wind, fog) and the local time zone. The daily budgets are our own politeness caps. | The position you are at. | The weather stays as it is. | optional |
+| NOAA IMS snow cover (NSIDC) | `noaadata.apps.nsidc.org` | The satellites' daily 1 km snow map of the Northern Hemisphere, for where snow lies (Experimental "Local snow" only): one file a day, kept for three days. The daily budgets are our own politeness caps. | Nothing but the day's file name. | The snow comes from the weather alone. | optional |
 | Photon (komoot) | `photon.komoot.io` | The map's address and place search. (The status bar's town names no longer come from it: they are read from the Overture Maps data.) | What you type, and your position (to rank nearby results first). | Search says it is unavailable for a moment. | optional |
 | Nominatim (OpenStreetMap) | `nominatim.openstreetmap.org` | The map's street and address search, only when you press Enter (its usage policy forbids autocomplete). What you typed is sent to it, with an area around your position as a bias. |
 | Wikipedia, Wikidata | `en.wikipedia.org`, `de.wikipedia.org`, `fr.wikipedia.org`, `it.wikipedia.org`, `es.wikipedia.org`, `pt.wikipedia.org`, `nl.wikipedia.org`, `pl.wikipedia.org`, `cs.wikipedia.org`, `sk.wikipedia.org`, `sv.wikipedia.org`, `no.wikipedia.org`, `da.wikipedia.org`, `fi.wikipedia.org`, `hu.wikipedia.org`, `ro.wikipedia.org`, `el.wikipedia.org`, `tr.wikipedia.org`, `ru.wikipedia.org`, `uk.wikipedia.org`, `ja.wikipedia.org`, `ko.wikipedia.org`, `zh.wikipedia.org`, `hr.wikipedia.org`, `sl.wikipedia.org`, `bg.wikipedia.org`, `sr.wikipedia.org`, `www.wikidata.org` | Landmarks in the map's search as you type (what you typed is sent; not your position). The answers to "highest bridge in Switzerland" ship with the app (`server/superlatives_data.py`, from Wikidata, CC0). |
 | OSRM routing (FOSSGIS) | `routing.openstreetmap.de` | GPS routes over long distances on the map. | The start and the destination of the route. | No new route until it answers. | optional |
+| Valhalla routing (FOSSGIS) | `valhalla1.openstreetmap.de` | GPS routes without highways, when "Avoid highways" is on. | The start and the destination of the route, and the heading. | The normal route instead. | optional |
+| adsb.lol | `api.adsb.lol` | Live air traffic (off by default; Settings, Air traffic): the aircraft around you, about every 15 seconds while it is on and you are in the world. Aircraft data © adsb.lol contributors (ODbL). | Your approximate area only: a point on a 0.25 degree grid (about 17 miles / 28 km), never your exact position, and a search radius. | The aircraft stay where they are predicted; airplanes.live or adsb.fi stand in. | optional |
+| airplanes.live, adsb.fi | `api.airplanes.live`, `opendata.adsb.fi` | Stand-ins for live air traffic, asked only while adsb.lol is slow, refusing or rate-limiting ([adsb.fi](https://adsb.fi) asks for this credit with a link). | The same coarse point and radius. | No new aircraft until a source answers. | optional |
+| adsbdb | `api.adsbdb.com` | Where each airline flight is going, only with Flight routes on; kept in memory only, never saved. | The flight numbers of the aircraft around you (not your position). | No routes in the labels. | optional |
 | EGM2008 gravity model (SourceForge) | `downloads.sourceforge.net` | Real gravity, which differs slightly from place to place (74 MB, downloaded once). | Nothing but the download. | Standard gravity is used. | optional |
+
+## Earth Radio
+
+| Source | Address | Use |
+|---|---|---|
+| Radio Browser and Wikidata | `*.api.radio-browser.info`, `query.wikidata.org` | Radio Browser receives a search centre rounded to one degree, or a country code. Wikidata receives a centre rounded to half a degree for nearby station records. |
+| FCC | `transition.fcc.gov`, `www.fcc.gov` | Upstream US AM and FM transmitter records. During play the server reads the project's weekly FCC pack from GitHub Pages. It can use an older verified pack when a shard is unavailable. |
+| Icecast | `dir.xiph.org` | Stream directory for matching stations to playable audio. |
+| National Weather Service | `www.weather.gov`, `api.weather.gov` | The weather-band catalogue uses the NOAA transmitter list from the website. The API policy covers forecasts and alerts. |
+| Radio Garden and iHeart | `radio.garden`, `us.api.iheart.com` | Optional station directories. Radio Garden supplies channels by place. iHeart supplies a US station list. |
+| TuneIn and StreamTheWorld | `opml.radiotime.com`, `playerservices.streamtheworld.com` | Optional stream lookups. TuneIn receives town or country searches. StreamTheWorld receives station mount names. |
 
 ## The app itself
 
@@ -138,7 +160,27 @@ Baden-Wurttemberg (`owsproxy.lgl-bw.de`), Lower Saxony (`opendata.lgln.niedersac
 - **Country and state borders, big town names** (Natural Earth): the world map.
 - **US Interstates and US routes** (Natural Earth): the world map's Highways layer.
 - **Climate zones** (Beck et al. Köppen-Geiger map): which trees grow where and which landscape sounds play.
+- **Ecoregions, forest leaf types, European tree genera** (RESOLVE Ecoregions 2017; Copernicus Global Land Cover
+  100 m, 2019; ForestPaths European Tree Genus Map 2020, early access): shipped for the tree species rules to come
+  (which regional trees grow where, how many trees are conifers, Europe's pines, spruces, larches, beeches and oaks).
+  Nothing uses them yet.
+
+  **Rebuilding the species maps.** Each file is made by one script from its public source. Nothing reads these
+  maps yet; once the species rules do, their cache key should hash the files, so a rebuilt file does not serve cells
+  made from the old one. The PNG and npz encoders can differ between Pillow / numpy versions: if a rebuilt file's
+  sha256 differs, compare the decoded arrays.
+
+  | File | sha256 | Recipe |
+  |---|---|---|
+  | `server/ecoregions_2017_0p05.png` | `a6fba5c0fc2cb1149c7777d7083be3beef6180f300ebc4ea3a18b387adf98a31` | `Ecoregions2017.zip` from https://storage.googleapis.com/teow2016/, unzipped; `python tools/build_ecoregions.py Ecoregions2017.shp` (pyshp, Pillow) |
+  | `server/ecoregions_2017.json` | `83513689e262e11e273f557e224e26c544d97aeab14f300155e784a89d084c01` | written by the same run |
+  | `server/leaftype_2019.png` | `ef16c485d6f6bfd4c919d28b5b9ce99ed05950769e98296ecd9c89c756ceaa0e` | `PROBAV_LC100_global_v3.0.1_2019-nrt_Forest-Type-layer_EPSG-4326.tif` from Zenodo record 3939050; `python tools/build_leaftype.py <that tif>` (tifffile, imagecodecs) |
+  | `server/treegenus_2020.npz` | `c757e759d2fa32f0eae7386e4b67758e225fb998784d2c2b748872889835b403` | the tiles of Zenodo record 13341104 (`ulx_*.zip`) in one folder; `python tools/build_treegenus.py <folder>` (overview level 2, 40 m; tifffile, imagecodecs) |
+  | `server/leaftype_cci_2015.png` | (none) | not built or shipped yet: `ESACCI-LC-L4-LCCS-Map-300m-P1Y-2015-v2.0.7.tif` from CEDA (https://dap.ceda.ac.uk/neodc/esacci/land_cover/data/land_cover_maps/v2.0.7/); `python tools/build_leaftype_cci.py <that tif>` (tifffile; imagecodecs if compressed). Once built it needs a sha256 here, a `tools/build_app.py` line and `leaftype.PATHS` |
 - **Oil wells and refineries** (OpenStreetMap, exported once): pump jacks, refinery sounds.
+- **Power plants** (OpenStreetMap through GMWID, WRI's Global Power Plant Database, Global Energy Monitor,
+  GeoNuclearData, powerplantmatching; bundled, no requests while playing): the map's Power plants layer, the plants'
+  steam plumes and lights, the real cooling towers and chimneys.
 - **Bridge types** (the US National Bridge Inventory and Wikidata): trusses, arches, suspension and cable-stayed
   bridges, and their real spans and heights.
 - **The Overture Maps file index**: a copy for when its server does not answer.

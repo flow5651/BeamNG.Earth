@@ -325,6 +325,11 @@ class Source:
     def wanted(self, key):
         return ON and covers(_key(key).bounds())
 
+    def on_disk(self, key):
+        """Are the cell's records on disk (an empty record set too; not read)?"""
+        p = self.path(_key(key))
+        return bool(p) and os.path.exists(p)
+
     # ---- what is here ----
     def cached(self, key):
         """The cell's Records in memory or on disk, or None (never the network)."""
@@ -395,9 +400,10 @@ class Source:
                 self._pending.pop(k, None)
             ev.set()
 
-    def load(self, key, kind="demand"):
+    def load(self, key, kind="demand", raise_errors=False):
         """The cell's Records, downloaded now when not here (one process at a time: an xproc lock), or None when the
-        download failed (asked again after RETRY_S). Blocks: the background threads and saved-area downloads only."""
+        download failed (asked again after RETRY_S; raise_errors: its error raised instead, a saved area's step,
+        areas.py, says why). Blocks: the background threads and saved-area downloads only."""
         import xproc
         key = _key(key)
         got = self.cached(key)
@@ -421,6 +427,8 @@ class Source:
                 log.debug("bdtopo fetch %s: %s: %s", key, type(e).__name__, e)
                 with self._lock:
                     self._failed[k] = time.time()
+                if raise_errors:
+                    raise
                 return None
             got = Records(arrays) if len(arrays["lon"]) else EMPTY
             if p:
@@ -441,22 +449,28 @@ class Source:
 
     def _features(self, key, kind):
         import json
+        from roadz import wfs_done, wfs_matched, wfs_page
         lon0, lat0, lon1, lat1 = key.bounds()
         feats = []
+        nm = None
         for page in range(PAGES):
             url = (f"{WFS_URL}?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=BDTOPO_V3:batiment"
                    f"&PROPERTYNAME={FIELDS}&BBOX={lon0:.6f},{lat0:.6f},{lon1:.6f},{lat1:.6f},CRS:84&SRSNAME=CRS:84"
                    f"&OUTPUTFORMAT=application/json&COUNT={PAGE}&STARTINDEX={page * PAGE}&SORTBY=cleabs")
-            res = self.fetcher.get(url, kind=kind, lane=LANE, headers={"Accept-Encoding": "gzip"})
+            # (roadz's lane and rule: a retry that answers counts for nothing; a page that is not a whole one
+            # (roadz.wfs_page) fails the cell: nothing saved, asked again after RETRY_S; tq457)
+            res = self.fetcher.get(url, kind=kind, lane=LANE, headers={"Accept-Encoding": "gzip"}, retry_fault="final")
             body = res.body
             if body[:2] == b"\x1f\x8b":
                 body = gzip.decompress(body)
             with self._lock:
                 self.stats["requests"] += 1
                 self.stats["bytes"] += len(res.body)
-            got = json.loads(body.decode("utf-8")).get("features") or []
+            got, n = wfs_page(json.loads(body.decode("utf-8")), page * PAGE, PAGE)
             feats += got
+            nm = wfs_matched(nm, n, len(feats))
             if len(got) < PAGE:
+                wfs_done(nm, len(feats))
                 return feats
         raise IOError(f"bdtopo {key}: more than {PAGES * PAGE} buildings")
 

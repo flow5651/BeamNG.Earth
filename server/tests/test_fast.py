@@ -1,6 +1,7 @@
 """fast: the Rust kernels (earthfast) against independent references (Pillow, the JSON encoder, plain sums), and
 fast.require. The Python twins they replaced are gone (the user, 2026-10-21: "we dont need 2 versions of the same
 thing"); each module's own tests check its results."""
+import ast
 import os
 import sys
 import types
@@ -15,6 +16,83 @@ import fast  # noqa: E402
 
 
 class RequireTest(unittest.TestCase):
+    def test_shipped_kernel_meets_server_calls(self):
+        server = Path(fast.__file__).parent
+        # (the server's own startup guard: version, far lease and species interfaces; fast.require alone passed a
+        # species-less 702, Codex slice B r1 P2)
+        fast.require_far_lease("server startup")
+        for path in sorted(server.glob("*.py")):
+            src = path.read_text(encoding="utf-8")
+            if "fast" not in src:
+                continue
+            tree = ast.parse(src)
+            modules = {"fast"}
+            functions = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules.update(alias.asname or alias.name for alias in node.names if alias.name == "fast")
+                if isinstance(node, ast.ImportFrom) and node.module == "fast":
+                    functions.update(alias.asname or alias.name for alias in node.names if alias.name in ("require", "native"))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                fn = call.func
+                direct = isinstance(fn, ast.Name) and fn.id in functions
+                qualified = (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                             and fn.value.id in modules and fn.attr in ("require", "native"))
+                if (direct or qualified) and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int:
+                    required = call.args[0].value
+                    if required > min(fast.MIN_VERSION, fast._ef.VERSION):
+                        with self.subTest(file=path.name, line=call.lineno):
+                            self.fail(f"call requires {required}, startup minimum {fast.MIN_VERSION}, loaded {fast._ef.VERSION}")
+
+    def test_startup_rejects_incomplete_673(self):
+        for fields in ({}, {"road_swap_snapshot": lambda: None}, {"ROAD_SWAP_SNAPSHOT_VERSION": 2}):
+            module = types.SimpleNamespace(VERSION=fast.MIN_VERSION, **fields)
+            with self.subTest(fields=sorted(fields)), mock.patch.object(fast, "_ef", module), \
+                    self.assertRaisesRegex(fast.NativeMissing, "road_swap_snapshot"):
+                fast.require(fast.MIN_VERSION, "the world server")
+
+    def test_startup_wants_703_and_the_species_interface(self):
+        """F2 (Codex on PR #1545): species.rs rode the 702 rebuild (shared with tq334's ledger), and a version number
+        alone cannot tell a binary with the species kernels from one without, so the startup guard also names
+        SPECIES_ABI: an older or species-less module refuses at start, not at the first conifer lookup. 703 (tq567 /
+        tq557: the decision digests, decisions.SLICE_NATIVE) is the startup minimum since the isolation release."""
+        def ef(**kw):
+            return types.SimpleNamespace(road_swap_snapshot=lambda: None, ROAD_SWAP_SNAPSHOT_VERSION=2,
+                                         FAR_LEASE_ABI=1, **kw)
+        self.assertEqual(fast.MIN_VERSION, 703)
+        self.assertEqual(getattr(fast, "SPECIES_ABI", None), 1)
+        for module, ok in ((ef(VERSION=703, SPECIES_ABI=1), True), (ef(VERSION=703), False),
+                           (ef(VERSION=703, SPECIES_ABI=2), False), (ef(VERSION=702, SPECIES_ABI=1), False),
+                           (ef(VERSION=700), False)):
+            with self.subTest(module=module), mock.patch.object(fast, "_ef", module):
+                if ok:
+                    fast.require_far_lease("the world server")
+                else:
+                    with self.assertRaisesRegex(fast.NativeMissing, "species interface"):
+                        fast.require_far_lease("the world server")
+
+    def test_shipped_binary_checks_use_the_startup_guard(self):
+        """Codex slice B r1 P2: the checked-in binary's preflight (quality.yml runs test_shipped_kernel_meets_server_calls
+        before rebuilding) and the quality gate checked fast.require only: a species-less 702 passed them, though the
+        server refuses it at start (require_far_lease). Both use the startup guard now."""
+        stale = types.SimpleNamespace(VERSION=fast.MIN_VERSION, FAR_LEASE_ABI=fast.FAR_LEASE_ABI,
+                                      road_swap_snapshot=lambda: None, ROAD_SWAP_SNAPSHOT_VERSION=2)
+        with mock.patch.object(fast, "_ef", stale), self.assertRaisesRegex(fast.NativeMissing, "species interface"):
+            self.test_shipped_kernel_meets_server_calls()
+        gate = (Path(fast.__file__).parents[1] / "tools" / "quality_gate.py").read_text(encoding="utf-8")
+        self.assertIn('fast.require_far_lease("quality gate")', gate)
+        self.assertIn('"test_species"', gate, "the gate runs the species kernels' goldens")
+
+    def test_lib_rs_names_species_abi_and_703(self):
+        import re
+        src = Path(fast.__file__).parents[1] / "native" / "earthfast" / "src"
+        self.assertEqual(re.findall(r'm\.add\("VERSION", (\d+)\)', (src / "lib.rs").read_text(encoding="utf-8")),
+                         ["703"])
+        self.assertEqual(re.findall(r'm\.add\("SPECIES_ABI", (\d+)\)', (src / "species.rs").read_text(encoding="utf-8")),
+                         [str(getattr(fast, "SPECIES_ABI", None))])
+
     def test_require(self):
         saved = fast._ef
         try:
@@ -63,6 +141,7 @@ class FastTest(unittest.TestCase):
         js = veg.JsonRows(fast._ef.veg_rows_json(*(np.ascontiguousarray(c, np.int64 if i == 0 else np.float64)
                                                    for i, c in enumerate(cols))))
         js.n = n
+        js.nz = veg._nz_used(cols[0])           # (as _tile_rows: the New Zealand groups its rows use name the header)
         with tempfile.TemporaryDirectory() as tmp:
             a = veg.write_tile(tmp, "/v", 1, 0, 0, rows)
             with open(os.path.join(tmp, "veg_1_0_0.json")) as fh:
@@ -89,7 +168,7 @@ class FastTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in json.loads(flat_got).items() if k not in ("audio", "biome")},
                          json.loads(flat_want))
         doc = json.loads(flat_got)
-        self.assertEqual((doc["groups"], doc["stride"]), (list(veg.GROUPS), veg.FLAT_STRIDE))
+        self.assertEqual((doc["groups"], doc["stride"]), (veg.groups_list(), veg.FLAT_STRIDE))
         self.assertEqual(doc["flat"], [v for r in json.loads(got)["items"] for v in r])
 
 

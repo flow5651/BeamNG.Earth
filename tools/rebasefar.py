@@ -23,6 +23,7 @@ import types
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "server"))
+import npyguard  # noqa: E402,F401  (first: numpy's AVX-512 kernels held back before anything imports numpy)
 os.environ["BNE_REVISIT"] = "off"
 
 
@@ -105,7 +106,7 @@ def main():
     fa, fb = geodesy.EnuFrame(lat, lon_a), geodesy.EnuFrame(lat, lon)
     geo_jobs = jobs_of(True, [(1, fa), (2, fb)], lat, lon, args.scale)
     old_jobs = jobs_of(False, [(1, fa), (2, fb)], lat, lon, args.scale)
-    bw._s = bw._State(os.path.expanduser("~/.cache/beamng-earth"), args.offline, True, True, True, True, True, True)
+    bw._s = bw._State(os.path.expanduser("~/.cache/beamng-earth"), args.offline, True, True, True, True, bw.AIRPORTS_POINTER, True)
     out = tempfile.mkdtemp(prefix="rebasefar_")
     zoom = 15
     try:

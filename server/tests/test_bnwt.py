@@ -435,8 +435,18 @@ class ContentGuard(unittest.TestCase):
     columns, the query, the clipping, the WKB decode, the column builders; Overture's tiles' reader and its FORMAT; the
     block path) must bump that archive's bnwt.CONTENT (the old archives are then not read) or show that the output is
     unchanged; then the fingerprint here is updated."""
-    FINGERPRINT = {("base", 1): "925b2e6e87dc4a6c", ("transportation", 1): "98802c4b9213d440",
-                   ("buildings", 1): "0c37ee4249d499ca", ("places", 1): "af34ebc49196615b"}
+    # (2026-11-18: mapgeom.text_column ported to Rust, earthfast 454; its output byte for byte the same: 11.3 M values
+    # over three cold visits and test_textcol_native's parity, so the archives stay at CONTENT 1)
+    # (2026-11-22: Reader.query's connection made at its first statement, _run's simplification of whole division
+    # outlines kept by their WKB (_simplified): the same statements and the same pure function; no base layer
+    # simplifies; CIP units of Manhattan, the open sea, the Sahara and the Yukon byte for byte the same; base stays at 1)
+    # (2026-12-18, tq557: bnwtunit.unit_rows takes a file's STAC box from StacIndex.files' record when the release has no
+    # bundle and raises RuntimeError, never StopIteration, for a file without one; the bundled path's boxes are the same
+    # rows: 6 base units of 2026-11-18.0 (10_306_390, 10_288_384, 10_295_387, 10_298_397, 10_301_399, 10_305_397) built
+    # with the bundle and with it off are byte for byte the old code's bundled parts (test_bnwt_stac RealBundleOffTest,
+    # run on real data); base stays at 1)
+    FINGERPRINT = {("base", 1): "c03bdad4f5d28814", ("transportation", 1): "3d94e4d2261a7dd0",
+                   ("buildings", 1): "628fa00065e3eecd", ("places", 1): "21b3b00b2b99c951"}
 
     @staticmethod
     def fingerprint(name):

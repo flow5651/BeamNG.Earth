@@ -3,6 +3,7 @@ TextureCooker at run time, which has deadlocked the game under heavy loading and
 copy of the mod (a BeamMP server's). Since 2026-11-13 most of them are made at install time from lossless sources
 (mod/texture_sources, modtextures.py, native texdds.rs; tools/mod_textures_dds.py makes the sources)."""
 import hashlib
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MOD = ROOT / "mod" / "beamng_earth"
@@ -46,7 +48,8 @@ def dds_levels(data):
 def material_textures():
     """{vfs path: [materials.json files naming it]} for every /levels/beamng_earth/ texture a material names."""
     out = {}
-    for p in LEVEL.rglob("*.materials.json"):
+    # (cliff_materials.src.json: the cliffs' materials, loaded by cliffmaterials.lua by path only when cliffs are on)
+    for p in [*LEVEL.rglob("*.materials.json"), *LEVEL.rglob("*_materials.src.json")]:
         for m in re.finditer(r'"(/levels/beamng_earth/[^"]+\.(?:png|dds|jpg))"', p.read_text(encoding="utf-8")):
             out.setdefault(m.group(1), []).append(p.name)
     return out
@@ -67,6 +70,39 @@ def check_pow2_mips(test, data, what):
 
 
 class ModTexturesTest(unittest.TestCase):
+    def test_ground_detail_keeps_neutral_grain_and_distance_fade_in_bc7(self):
+        import numpy as np
+        from PIL import Image
+
+        data = (MOD / "art/beamngEarth/detail_ground.dds").read_bytes()
+        self.assertEqual(data[84:88], b"DX10")
+        self.assertEqual(struct.unpack_from("<I", data, 128)[0], 98)  # BC7 UNORM
+        levels = dds_levels(data)
+        self.assertEqual([(w, h) for w, h, _ in levels], [(512 >> k, 512 >> k) for k in range(10)])
+        offset = 148
+        contrast = []
+        for w, h, size in levels:
+            # Read each authored mip as the only level of the texture.
+            header = bytearray(data[:148])
+            struct.pack_into("<5I", header, 12, h, w, size, 0, 1)
+            with Image.open(io.BytesIO(header + data[offset:offset + size])) as image:
+                r, g, b, a = np.asarray(image).transpose(2, 0, 1)
+            np.testing.assert_array_equal(r, g)
+            np.testing.assert_array_equal(r, b)
+            np.testing.assert_array_equal(a, 255)
+            contrast.append(float(r.std()))
+            if w <= 16:
+                np.testing.assert_array_equal(r, 128)
+            offset += size
+        self.assertGreater(contrast[0], 6)
+        self.assertEqual(sorted(contrast, reverse=True), contrast)
+
+    def test_cliff_materials_not_loaded_by_the_engine(self):
+        """The engine loads every *.materials.json under the level at each level load: the cliffs' materials (their DDS
+        made only with BNE_CLIFFS) carry another name, read by cliffmaterials.lua by path when cliffs are on."""
+        self.assertEqual([p.name for p in LEVEL.rglob("cliff*.materials.json")], [])
+        self.assertTrue((LEVEL / "art/shapes/beamngEarth/cliff_materials.src.json").is_file())
+
     def test_no_png_textures_left_in_the_level(self):
         left = [str(p.relative_to(MOD)) for p in LEVEL.rglob("*") if p.suffix.lower() in (".png", ".jpg", ".tga")
                 and TERRAINS not in p.parents and p.name != "beamng_earth_preview.jpg"]
@@ -105,7 +141,7 @@ class ModTexturesTest(unittest.TestCase):
     def test_install_makes_every_texture(self):
         """modtextures.build (install.py's step) makes every DDS of the manifest: its format, pow2 sides, whole mip
         chain; a second build keeps them all (the stamp); the bytes are the same with one thread."""
-        todo = modtextures.plan()
+        todo = modtextures.plan(env={"BNE_CLIFFS": "1", "BNE_CLIFF_ROAD_CUTS": "1"})
         self.assertGreater(len(todo), 140)
         with tempfile.TemporaryDirectory() as d:
             n, kept, _s = modtextures.build(d, todo)
@@ -134,6 +170,43 @@ class ModTexturesTest(unittest.TestCase):
             (Path(d) / modtextures.STAMP).write_text(json.dumps(stamp))
             self.assertEqual(modtextures.reusable(d, todo), set(todo) - {some})
 
+    def test_encode_batches_keep_fallback_and_cache_stamp(self):
+        from PIL import Image
+
+        native = modtextures.native()
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            mod, cache = work / "mod", work / "cache"
+            mod.mkdir()
+            cache.mkdir()
+            source, fallback = work / "normal.png", work / "fallback.png"
+            Image.new("RGB", (8, 8), (12, 34, 56)).save(source)
+            Image.new("RGB", (8, 8), (78, 90, 123)).save(fallback)
+            encoded = native.texture_dds(source.read_bytes(), "BC7", "data")
+            (mod / "kept.dds").write_bytes(encoded)
+            (cache / "already-cached.dds").write_bytes(encoded)
+            todo = {f"tiles/{i}.dds": dict(path=str(source), key=f"tile-{i}", format="BC7", role="data")
+                    for i in range(6)}
+            todo["tiles/3.dds"].update(path=str(work / "missing.png"),
+                                       fallback=dict(path=str(fallback), key="bundled"))
+            todo["kept.dds"] = dict(todo["tiles/0.dds"], key="already-kept")
+            todo["cached.dds"] = dict(todo["tiles/0.dds"], key="already-cached")
+
+            encoder = mock.Mock(texture_dds_files=mock.Mock(wraps=native.texture_dds_files))
+            with mock.patch.object(modtextures, "native", return_value=encoder), \
+                 mock.patch.object(modtextures, "DDS_BATCH_SIZE", 2):
+                made_count, reused_count, _ = modtextures.build(str(mod), todo, keep={"kept.dds"},
+                                                               threads=3, cache_dir=str(cache))
+
+            self.assertEqual((made_count, reused_count), (6, 2))
+            self.assertEqual([(len(call.args[0]), call.args[1]) for call in encoder.texture_dds_files.call_args_list],
+                             [(2, 3), (2, 3), (1, 1), (2, 3)])
+            bundled = native.texture_dds(fallback.read_bytes(), "BC7", "data")
+            self.assertEqual((mod / "tiles/3.dds").read_bytes(), bundled)
+            self.assertEqual((cache / "bundled.dds").read_bytes(), bundled)
+            self.assertFalse((cache / "tile-3.dds").exists())
+            self.assertTrue(modtextures.current(str(mod), todo))
+
     def test_derived_maps_are_the_tools_own(self):
         """A texture set's normal / roughness maps made from its colour map are the build tools' (bit for bit)."""
         import numpy as np
@@ -144,7 +217,9 @@ class ModTexturesTest(unittest.TestCase):
         seen = set()
         for rel, e in sorted(entries.items()):
             kind = e.get("derive", "").split(":")[0]
-            if not kind or kind in seen:
+            # ("coverage" is no derived map: level 0 as its source, the mips scaled, texdds.rs coverage_levels and its
+            # tests; test_twig_lods)
+            if not kind or kind in seen or kind == "coverage":
                 continue
             seen.add(kind)
             src = (ROOT / "mod" / "texture_sources" / e["source"]).read_bytes()

@@ -452,6 +452,65 @@ do
   core_levels, extensions = nil, savedExt
 end
 
+-- our level missing from core_levels' list (read while the level's files were being written): the list is dropped
+-- once (onFilesChanged) and read again; a second miss within 10 s neither drops it again nor calls the stock function
+-- (it would index nil every frame and leave the minimap's ImGui window open); other levels stay stock
+do
+  local levelTable = { levelName = 'beamng_earth', spawnPoints = info.spawnPoints }
+  local listed, refreshes, refreshArg, stockCalls, seen = false, 0, nil, 0, nil
+  local stock = function(id, elements)
+    stockCalls = stockCalls + 1
+    seen = {}
+    for _, sp in ipairs(core_levels.getLevelByName(id).spawnPoints) do seen[#seen + 1] = sp.objectname end
+  end
+  local other = { levelName = 'italy', spawnPoints = { { objectname = 'spawn_a' } } }
+  core_levels = {
+    onGetRawPoiListForLevel = stock,
+    getLevelByName = function(id) if id == 'italy' then return other end return listed and levelTable or nil end,
+    onFilesChanged = function(files) refreshes = refreshes + 1; refreshArg = files end,
+  }
+  local savedExt, savedClock = extensions, os.clock
+  extensions = { hookUpdate = function() end }
+  local clock = 1000
+  os.clock = function() return clock end
+  li._poiRefreshAt = nil
+  T.check(li.hookSpawnPois(), 'POIs miss: wrapped')
+  -- missing, and still missing after the refresh: one refresh, no stock call, no error
+  local ok = pcall(core_levels.onGetRawPoiListForLevel, 'beamng_earth', {})
+  T.check(ok and refreshes == 1 and stockCalls == 0, 'POIs miss: the list dropped once, the stock function not called')
+  T.check(type(refreshArg) == 'table' and refreshArg[1] and refreshArg[1].filename == li.PATH,
+    'POIs miss: onFilesChanged told of our info.json')
+  clock = 1009
+  ok = pcall(core_levels.onGetRawPoiListForLevel, 'beamng_earth', {})
+  T.check(ok and refreshes == 1 and stockCalls == 0, 'POIs miss: a second miss within 10 s does not drop the list again')
+  -- after 10 s the list is dropped again; this time it holds our level: the stock function runs, ours left out
+  clock = 1010.5
+  core_levels.onFilesChanged = function(files) refreshes = refreshes + 1; listed = true end
+  ok = pcall(core_levels.onGetRawPoiListForLevel, 'Beamng_Earth', {})
+  T.check(ok and refreshes == 2 and stockCalls == 1 and #seen == 1 and seen[1] == li.DEFAULT,
+    'POIs miss: after 10 s dropped again, found, ours left out')
+  T.check(levelTable.spawnPoints == info.spawnPoints, 'POIs miss: the level keeps every spawn point')
+  -- found at once: no refresh
+  ok = pcall(core_levels.onGetRawPoiListForLevel, 'beamng_earth', {})
+  T.check(ok and refreshes == 2 and stockCalls == 2, 'POIs: found at once, no refresh')
+  -- a throwing onFilesChanged, or none at all: still no error, no stock call
+  listed, clock = false, 2000
+  core_levels.onFilesChanged = function() error('boom') end
+  ok = pcall(core_levels.onGetRawPoiListForLevel, 'beamng_earth', {})
+  T.check(ok and stockCalls == 2, 'POIs miss: a failing onFilesChanged is caught')
+  core_levels.onFilesChanged, clock = nil, 3000
+  ok = pcall(core_levels.onGetRawPoiListForLevel, 'beamng_earth', {})
+  T.check(ok and stockCalls == 2, 'POIs miss: no onFilesChanged, the spawn points left out')
+  -- another level: stock, no refresh
+  refreshes = 0
+  core_levels.onFilesChanged = function() refreshes = refreshes + 1 end
+  core_levels.onGetRawPoiListForLevel('italy', {})
+  T.check(refreshes == 0 and stockCalls == 3 and #seen == 1 and seen[1] == 'spawn_a', 'POIs: another level as stock')
+  li.unhookSpawnPois()
+  os.clock, li._poiRefreshAt = savedClock, nil
+  core_levels, extensions = nil, savedExt
+end
+
 -- "Where you left off": the car's place, saved while driving (at most every POS_EVERY_S, once moved POS_MOVE_M), and
 -- at once on a teleport, level end and game close (force)
 local PF = places.POS_FILE
@@ -491,4 +550,78 @@ do
   T.check(places.parseLatLon('https://www.openstreetmap.org/way/167488546') == nil, 'a link without a point')
   T.check(places.parseMapLink('41.66214 -72.76497') == nil, 'plain numbers are not a link')
 end
+-- the level's region (2026-11-27 mod-compatibility study): info.json's region and the country word the game's traffic
+-- reads, and the region's police.vehGroup.json; written only when the region, country or mods setting changes (each
+-- write is a file event and a rebuilt level list), the police group made only then; none outside the regions; another
+-- mod's police file left alone
+do
+  li._reset()
+  local P = li.POLICE_PATH
+  local saved = { jsonEncodePretty = rawget(_G, 'jsonEncodePretty'), jsonEncode = rawget(_G, 'jsonEncode'),
+    readFile = readFile, writeFile = writeFile, FS = FS }
+  local disk, nwrites, removed = {}, 0, 0
+  jsonEncode = function(t) return 'J' .. tostring(t.region) .. '|' .. tostring(t.country) .. '|' .. tostring(t.bngEarth) end
+  jsonEncodePretty = nil
+  readFile = function(p) return disk[p] end
+  writeFile = function(p, text) disk[p] = text; nwrites = nwrites + 1; return true end
+  local stamps = {}
+  local jr = jsonReadFile
+  jsonReadFile = function(p)
+    if p == P and disk[P] then return { data = {}, bngEarth = stamps[P] } end
+    if p == li.PATH and disk[p] then
+      local r, c = disk[p]:match('^J([^|]*)|([^|]*)|')
+      return { region = r ~= 'nil' and r or nil, country = c }
+    end
+    return jr(p)
+  end
+  FS = { fileExists = function(_, p) return disk[p] ~= nil end,
+         removeFile = function(_, p) disk[p] = nil; removed = removed + 1 end }
+  local made = 0
+  local function police() made = made + 1 return { { model = 'fullsize', config = 'police' } } end
+  li.write(l2)                                     -- (places.lua's write at load: info.json without a region)
+  local w0 = nwrites
+  T.check(li.syncRegion('northAmerica', 'us', police, false), 'region: the first region written')
+  T.check(nwrites == w0 + 2 and made == 1 and disk[li.PATH]:find('northAmerica|Every country %(USA%)')
+    and disk[P]:find('northAmerica|USA'), 'region: info.json (region, "Every country (USA)") and the police group')
+  stamps[P] = 'northAmerica|USA'
+  T.check(not li.syncRegion('northAmerica', 'US', police, false) and nwrites == w0 + 2 and made == 1,
+    'region: the same region again: nothing written, no group made')
+  T.check(li.syncRegion('northAmerica', 'CA', police, false) and made == 2 and disk[li.PATH]:find('|Every country|'),
+    'region: another country of the region the game has no word for: the plain text, the group again')
+  T.check(li.syncRegion('europe', 'DE', police, false) and disk[li.PATH]:find('europe|Every country %(Germany%)')
+    and disk[P]:find('europe|Germany'), 'region: a teleport to Germany')
+  local w1 = nwrites
+  T.check(li.syncRegion('europe', 'DE', police, true) and nwrites == w1 + 1 and disk[P]:find('|mods'),
+    'region: the mods setting changed: the police group only (info.json the same)')
+  T.check(li.syncRegion(nil, 'BR', nil, false) and disk[P] == nil and removed == 1
+    and disk[li.PATH]:find('^Jnil|Every country|'), 'region: none: our police file goes, info.json without a region')
+  T.check(li.regionWrites == 5, 'region: one write per change: ' .. li.regionWrites)
+  -- a police file some other mod put there (no bngEarth stamp): never written over or removed
+  li._reset()
+  li.write(l2)
+  disk[P], stamps[P] = 'theirs', nil
+  li.syncRegion('asiaPacific', 'JP', police, false)
+  T.check(disk[P] == 'theirs' and disk[li.PATH]:find('asiaPacific|Every country %(Japan%)'),
+    'region: another mod\'s police file left alone, info.json still written')
+  li.syncRegion(nil, 'BR', nil, false)
+  T.check(disk[P] == 'theirs', 'region: ... and not removed')
+  -- a session that starts where the last one ended: nothing written at all (the files on disk are of that region),
+  -- not even at the level start's write before the graph says where we are
+  li._reset()
+  disk[P], stamps[P] = nil, nil
+  li.write(l2)
+  li.syncRegion('asiaPacific', 'JP', police, false)
+  stamps[P] = 'asiaPacific|Japan'
+  li._reset()           -- (a new session: nothing in memory)
+  local w2, m2 = nwrites, made
+  T.check(not li.write(l2) and nwrites == w2, 'region: the level start keeps the file\'s region: no write')
+  T.check(not li.syncRegion('asiaPacific', 'JP', police, false) and nwrites == w2 and made == m2,
+    'region: the same as on disk: no write, no group made')
+  T.check(li.syncRegion('europe', 'IT', police, false) and disk[li.PATH]:find('europe|Every country %(Italy%)'),
+    'region: and a new one written')
+  jsonReadFile = jr
+  for k, v in pairs(saved) do _G[k] = v end
+  li._reset()
+end
+
 T.done('test_places')
