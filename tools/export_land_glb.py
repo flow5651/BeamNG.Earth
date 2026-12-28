@@ -2,15 +2,18 @@
 
 Builds one 1024 m terrain block centred on ``--lat/--lon`` exactly as the game does
 (graded DEM heightmap, road grading, satellite ground photo) and embeds the Yandex
-HD road network (vmap3 ``hd_road_surface`` + ``hd_road_marking_l/a``) into that
-relief: the terrain is first graded to the whole HD road corridor (both
-carriageways, median and tram averaged to one smooth cross-section height and
-blended into the surrounding terrain over shoulders), then every HD vertex is
-projected with ``geodesy.EnuFrame(lat, lon)``, clipped to the square, subdivided
-and draped onto the drawn terrain triangles (asphalt +2.5 cm, tram +3.5 cm,
-divider +3.7 cm, markings +5.5 cm) with adaptive local clearance.  No OSM road
-meshes and no buildings are exported.  Writes a self-contained glTF 2.0 binary
-(.glb), its sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
+HD road network (vmap3 ``hd_road_surface`` + ``hd_road_marking_l/a``, optional
+roadside layers from ``hd_road_surface_border``/``hd_road_vegetation``/``vegetation``)
+into that relief: the terrain is first graded to the whole HD corridor (road
+surfaces, median, tram, curb/sidewalk shelf and pedestrian surfaces averaged to
+one smooth cross-section height and blended into the surrounding terrain over
+shoulders; lawns excluded), then every HD vertex is projected with
+``geodesy.EnuFrame(lat, lon)``, clipped to the square, subdivided and draped onto
+the drawn terrain triangles (asphalt +2.5 cm, tram +3.5 cm, divider +3.7 cm,
+markings +5.5 cm, curb/sidewalk by the swept profile heights, pedestrian +17.5 cm,
+lawns +1.3 cm) with adaptive local clearance for flat groups.  No OSM road meshes
+and no buildings are exported.  Writes a self-contained glTF 2.0 binary (.glb),
+its sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
 
     python tools/export_land_glb.py --lat 56.860935 --lon 53.177611 ^
         --hd-tiles <vmap3 tiles dir> --out out/izhevsk/terrain-hd-road.glb ^
@@ -89,6 +92,8 @@ def parse_args(argv=None):
                     help="max HD triangle edge (m) used to subdivide before draping onto the terrain (default 1.5)")
     ap.add_argument("--no-hd-grade", action="store_true",
                     help="skip grading the terrain to the whole HD road corridor (roads will follow the raw DEM/OSM grading)")
+    ap.add_argument("--no-hd-roadside", action="store_true",
+                    help="do not export roadside layers (curbs, sidewalks, pedestrian surfaces, lawns) next to HD roads")
     ap.add_argument("--hd-grade-radius", type=float, default=55.0,
                     help="disk radius (m) for averaging the graded ground across the HD road corridor (default 55)")
     ap.add_argument("--hd-grade-blend", type=float, default=25.0,
@@ -141,6 +146,8 @@ def material_look(name):
         return (0.42, 0.41, 0.38, 1.0), 0.88, 0.0
     if "curb" in n or "kerb" in n:
         return (0.36, 0.36, 0.34, 1.0), 0.88, 0.0
+    if "lawn" in n or "grass" in n:
+        return (0.174, 0.304, 0.084, 1.0), 0.95, 0.0
     if "tactile" in n:
         return (0.55, 0.44, 0.10, 1.0), 0.80, 0.0
     if "crossing" in n or "zebra" in n:
@@ -275,17 +282,21 @@ def _subdivide_tri(a, b, c, max_edge, max_depth=14):
 
 
 def grade_hd_corridor(u, hd_data, frame, half, radius_m=55.0, blend_m=25.0):
-    """Grade the terrain heightfield to the whole HD road corridor (all carriageways + median + tram).
+    """Grade the terrain heightfield to the whole HD road corridor (carriageways, median, tram,
+    curb + sidewalk shelf and explicit pedestrian surfaces).
 
     The pipeline's OSM grading only flattens the OSM road strips: a wide Yandex HD avenue (two
     carriageways with a median, often wider than the OSM way) otherwise sits on the raw DEM slope,
-    giving bumps and a big height difference between the two sides of one road.
+    giving bumps and a big height difference between the two sides of one road.  The swept sidewalk
+    shelf (~3 m beyond the carriageway edge) is graded too, so the slab and curb sit flat on the
+    terrain instead of being cut by a slope.
 
-    Here the HD road surfaces are rasterized into a mask; the target height is the average of the
-    current ground over the mask points within ``radius_m`` (larger than the corridor width, so both
-    carriageways and the median average to the same cross-section height and bumps are smoothed
-    along the road), and the terrain is replaced by that target inside the mask and blended back to
-    the surrounding ground over ``blend_m`` (cut/fill shoulders).
+    Here the HD corridor surfaces are rasterized into a mask (groups with ``grade_terrain: false``,
+    i.e. lawns, are skipped); the target height is the average of the current ground over the mask
+    points within ``radius_m`` (larger than the corridor width, so both carriageways, the median and
+    the sidewalk shelf average to the same cross-section height and bumps are smoothed along the
+    road), and the terrain is replaced by that target inside the mask and blended back to the
+    surrounding ground over ``blend_m`` (cut/fill shoulders).
     """
     import numpy as np
     from PIL import Image, ImageDraw
@@ -297,6 +308,10 @@ def grade_hd_corridor(u, hd_data, frame, half, radius_m=55.0, blend_m=25.0):
     ntri = 0
     for key, group in (hd_data.get("groups") or {}).items():
         if key.startswith("markings_"):
+            continue
+        # Lawns/land cover sit on the raw terrain (grade_terrain=false); flattening the mask under the whole
+        # landcover_lawn polygon would grade entire city blocks flat.
+        if group.get("grade_terrain") is False:
             continue
         pos_ll = np.asarray(group["positions"], np.float64)
         idx = np.asarray(group["indices"], np.int64).reshape(-1, 3)
@@ -368,7 +383,8 @@ def grade_hd_corridor(u, hd_data, frame, half, radius_m=55.0, blend_m=25.0):
     diff = np.abs(out - u)
     stats = {
         "applied": True,
-        "method": "disk average of the ground over the HD surface mask (both carriageways + median + tram), "
+        "method": "disk average of the ground over the HD corridor mask (road surfaces, median, tram, curb, "
+                  "sidewalk and pedestrian surfaces; lawns excluded via grade_terrain=false), "
                   "smoothstep blend to the surrounding terrain",
         "mask_area_m2": round(float(mask.sum()) * square * square, 1),
         "surface_triangles": int(ntri),
@@ -470,12 +486,32 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, 
     e_arr = np.asarray(e_arr, np.float64)
     n_arr = np.asarray(n_arr, np.float64)
     lift = float(base_lift) + float(group.get("y_offset_m", 0.0))
+    heights_rel = group.get("heights_m")
+    profile = heights_rel is not None and len(heights_rel) == len(pos_ll)
+    if profile:
+        heights_rel = np.asarray(heights_rel, np.float64)
     rect = (-half, -half, half, half)
     tris_out = []
+    tri_h_out = []
     for i0, i1, i2 in tris_in:
         pts = [(float(e_arr[i0]), float(n_arr[i0])),
                (float(e_arr[i1]), float(n_arr[i1])),
                (float(e_arr[i2]), float(n_arr[i2]))]
+        hfun = None
+        if profile:
+            # heights_m are defined per source vertex; they are affine over each source triangle, so every
+            # clipped/subdivided vertex gets the exact profile height from that plane.
+            (x0, y0), (x1, y1), (x2, y2) = pts
+            hv0, hv1, hv2 = float(heights_rel[i0]), float(heights_rel[i1]), float(heights_rel[i2])
+            det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+            if abs(det) > 1e-12:
+                c1 = ((hv1 - hv0) * (y2 - y0) - (hv2 - hv0) * (y1 - y0)) / det
+                c2 = ((x1 - x0) * (hv2 - hv0) - (x2 - x0) * (hv1 - hv0)) / det
+                c0 = hv0 - c1 * x0 - c2 * y0
+                hfun = lambda x, y, c0=c0, c1=c1, c2=c2: c0 + c1 * x + c2 * y
+            else:
+                hm = (hv0 + hv1 + hv2) / 3.0
+                hfun = lambda x, y, hm=hm: hm
         es = (pts[0][0], pts[1][0], pts[2][0])
         ns = (pts[0][1], pts[1][1], pts[2][1])
         if max(es) < rect[0] or min(es) > rect[2] or max(ns) < rect[1] or min(ns) > rect[3]:
@@ -494,22 +530,30 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, 
                 ta_area = 0.5 * ((tb[0] - ta[0]) * (tc[1] - ta[1]) - (tb[1] - ta[1]) * (tc[0] - ta[0]))
                 if ta_area > 1e-4:
                     tris_out.append((ta, tb, tc))
+                    if hfun is not None:
+                        tri_h_out.append((float(hfun(*ta)), float(hfun(*tb)), float(hfun(*tc))))
     if not tris_out:
         return None, None
     vmap = {}
     verts_en = []
+    verts_h = []
     vlist = []
     indices = []
     area_m2 = 0.0
-    for a, b, c in tris_out:
+    for ti, (a, b, c) in enumerate(tris_out):
         area_m2 += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
-        for p in (a, b, c):
+        th = tri_h_out[ti] if profile else None
+        for j, p in enumerate((a, b, c)):
             k = (round(p[0], 4), round(p[1], 4))
+            if profile:
+                k = (k[0], k[1], round(th[j], 3))
             vi = vmap.get(k)
             if vi is None:
                 vi = len(verts_en)
                 vmap[k] = vi
                 verts_en.append(p)
+                if profile:
+                    verts_h.append(th[j])
             vlist.append(vi)
     verts_en = np.asarray(verts_en, np.float64)
     tri_idx = np.asarray(vlist, np.int64).reshape(-1, 3)
@@ -519,7 +563,10 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, 
         inh = np.asarray(extra_ground(verts_en[:, 0], verts_en[:, 1]), np.float64)
         inherited_max = float(inh.max()) if len(inh) else 0.0
         ground_rel = ground_rel + inh
-    y_vert = ground_rel + lift
+    if profile:
+        y_vert = ground_rel + lift + np.asarray(verts_h, np.float64)
+    else:
+        y_vert = ground_rel + lift
 
     def base_ground(e, n):
         g = np.asarray(ground_y(e, n), np.float64)
@@ -531,39 +578,42 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, 
     # на сетке 2 м, поэтому на перегибе рельеф может выступить сквозь полотно. Сэмплируем рельеф внутри
     # каждого треугольника (барицентрическая сетка) и локально приподнимаем вершины, пока плоскость не
     # окажется всюду выше рельефа. Одна-две итерации: подъём вершин только увеличивает плоскость соседей.
-    clearance_safety = 0.008
-    clearance_level = 10
-    bary = []
-    for bi in range(clearance_level + 1):
-        for bj in range(clearance_level + 1 - bi):
-            bary.append((bi / clearance_level, bj / clearance_level,
-                         1.0 - (bi + bj) / clearance_level))
-    bary = np.asarray(bary, np.float64)
+    # Профильные группы (бордюр/тротуар, heights_m) не поднимаем: их высоты заданы профилем (низ бордюра
+    # утоплен в грунт, плита приподнята на 15 см), и рельеф под ними выровнен развёрткой коридора.
     base_y = y_vert.copy()
     raised_tris_total = 0
-    chunk = 20000
-    for _pass in range(3):
-        any_raised = False
-        v_raise = np.zeros(len(y_vert), np.float64)
-        for start in range(0, len(tri_idx), chunk):
-            sl = tri_idx[start:start + chunk]
-            if not len(sl):
-                continue
-            tri_xy = verts_en[sl]                                  # (T, 3, 2)
-            samples_xy = np.einsum("bk,tkc->tbc", bary, tri_xy)    # (T, B, 2)
-            plane_y = np.einsum("bk,tk->tb", bary, y_vert[sl])     # (T, B)
-            terrain_y = base_ground(samples_xy[:, :, 0], samples_xy[:, :, 1])
-            poke = (terrain_y - plane_y).max(axis=1)
-            need = np.where(poke > 1e-4, poke + clearance_safety, 0.0)
-            if np.any(need > 0):
-                any_raised = True
-                if _pass == 0:
-                    raised_tris_total += int((need > 0).sum())
-                for k in range(3):
-                    np.maximum.at(v_raise, sl[:, k], need)
-        if not any_raised:
-            break
-        y_vert = y_vert + v_raise
+    if not profile:
+        clearance_safety = 0.008
+        clearance_level = 10
+        bary = []
+        for bi in range(clearance_level + 1):
+            for bj in range(clearance_level + 1 - bi):
+                bary.append((bi / clearance_level, bj / clearance_level,
+                             1.0 - (bi + bj) / clearance_level))
+        bary = np.asarray(bary, np.float64)
+        chunk = 20000
+        for _pass in range(3):
+            any_raised = False
+            v_raise = np.zeros(len(y_vert), np.float64)
+            for start in range(0, len(tri_idx), chunk):
+                sl = tri_idx[start:start + chunk]
+                if not len(sl):
+                    continue
+                tri_xy = verts_en[sl]                                  # (T, 3, 2)
+                samples_xy = np.einsum("bk,tkc->tbc", bary, tri_xy)    # (T, B, 2)
+                plane_y = np.einsum("bk,tk->tb", bary, y_vert[sl])     # (T, B)
+                terrain_y = base_ground(samples_xy[:, :, 0], samples_xy[:, :, 1])
+                poke = (terrain_y - plane_y).max(axis=1)
+                need = np.where(poke > 1e-4, poke + clearance_safety, 0.0)
+                if np.any(need > 0):
+                    any_raised = True
+                    if _pass == 0:
+                        raised_tris_total += int((need > 0).sum())
+                    for k in range(3):
+                        np.maximum.at(v_raise, sl[:, k], need)
+            if not any_raised:
+                break
+            y_vert = y_vert + v_raise
     extra_raise = y_vert - base_y
     pos_g = np.stack([verts_en[:, 0], y_vert, -verts_en[:, 1]], axis=1)
     nrm = compute_normals(pos_g, tri_idx)
@@ -594,6 +644,11 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, 
         "y_min_m": float(pos_g[:, 1].min()),
         "y_max_m": float(pos_g[:, 1].max()),
     }
+    if profile:
+        stats["height_profile"] = True
+        stats["height_range_m"] = [round(float(heights_rel.min()), 4), round(float(heights_rel.max()), 4)]
+    if group.get("grade_terrain") is False:
+        stats["grade_terrain"] = False
     mesh_data = {"verts": verts_en, "tri": tri_idx, "raise": extra_raise, "top_base": ground_rel + extra_raise}
     return stats, mesh_data
 
@@ -776,6 +831,8 @@ def main(argv=None):
             hd_json_path = os.path.join(work_dir, "hd-road.wgs84.json")
             cmd = [args.hd_node, script, "--dir", os.path.abspath(args.hd_tiles), "--z", str(args.hd_z),
                    "--at", f"{lon},{lat}", "--size", f"{side:.3f}", "--wgs84", hd_json_path]
+            if args.no_hd_roadside:
+                cmd.append("--no-roadside")
             say("HD road export: " + " ".join(cmd))
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL if args.quiet else None)
         with open(hd_json_path, encoding="utf-8") as f:
@@ -933,8 +990,10 @@ def main(argv=None):
         hd_step = float(args.hd_step)
         if not (hd_step > 0):
             raise SystemExit("--hd-step must be > 0")
-        surface_keys = sorted(k for k in hd_groups if not k.startswith("markings_"))
+        road_surface_keys = ("road_surface", "road_median", "road_tram")
+        surface_keys = sorted(k for k in hd_groups if k in road_surface_keys)
         marking_keys = sorted(k for k in hd_groups if k.startswith("markings_"))
+        roadside_keys = sorted(k for k in hd_groups if k not in surface_keys and k not in marking_keys)
         surface_meshes = []
         for key in surface_keys:
             st, md = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, HD_BASE_LIFT, hd_step, None)
@@ -944,10 +1003,25 @@ def main(argv=None):
                 surface_meshes.append(md)
         clearance_at = None
         if marking_keys and surface_meshes:
+            # Запас разметки считается только по дорожному полотну (асфальт/медиана/трамвай), без бордюров,
+            # тротуаров, пешеходных поверхностей и газонов.
             _, clearance_at = build_clearance_grid(surface_meshes, ground_y, half)
         for key in marking_keys:
             st, md = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, HD_BASE_LIFT, hd_step,
                                     clearance_at)
+            if st is not None:
+                hd_stats.append(st)
+                total_road_tris += st["triangles"]
+        # Придорожные слои: бордюр/тротуар (профиль heights_m, высоты не поднимаются адаптивно),
+        # пешеходные поверхности (+0.15 м), газоны (grade_terrain=false, драпируются на рельеф) и
+        # газонные разделители (road_lawn, материал hd_lawn).
+        # Профильные группы лежат на выровненной полке коридора: им достаточно шага 4 м (мельче — только
+        # лишние треугольники вдоль длинных прямых кромок); остальные слои — обычный --hd-step.
+        profile_step = max(hd_step, 4.0)
+        for key in roadside_keys:
+            grp = hd_groups[key]
+            step_key = profile_step if grp.get("heights_m") is not None else hd_step
+            st, md = build_hd_layer(glb, key, grp, frame, half, ground_y, HD_BASE_LIFT, step_key, None)
             if st is not None:
                 hd_stats.append(st)
                 total_road_tris += st["triangles"]
@@ -1033,6 +1107,7 @@ def main(argv=None):
             "zoom": hd_data.get("zoom"),
             "tiles_read": hd_data.get("tiles_read"),
             "features": hd_data.get("features"),
+            "roadside": hd_data.get("roadside"),
             "surface_types_seen": hd_data.get("surface_types_seen"),
             "marking_colors": hd_data.get("marking_colors"),
             "marking_widths_cm": hd_data.get("marking_widths_cm"),
@@ -1051,13 +1126,18 @@ def main(argv=None):
         layer_list = ["terrain"] + ["hd_" + s["key"] for s in hd_stats]
         notes = [
             "Terrain relief is the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT), "
-            "then graded to the whole HD road corridor (disk-averaged cross-section over the HD surface mask with a "
-            "blended cut/fill shoulder) so both carriageways of a divided road share one smooth height.",
+            "then graded to the whole HD corridor (road surfaces, median, tram, curb/sidewalk shelf and pedestrian "
+            "surfaces; lawns excluded) with a disk-averaged cross-section and blended cut/fill shoulder, so both "
+            "carriageways of a divided road share one smooth height and the sidewalk shelf sits flat.",
             "Road surface and markings are Yandex vmap3 HD geometry (hd_road_surface / hd_road_marking_l / "
             "hd_road_marking_a), projected with geodesy.EnuFrame and draped onto the terrain triangles with "
             "adaptive local clearance so the relief never pokes through the road surface.",
-            "No OSM road meshes, buildings, props or vegetation are exported. Map buildings are only used internally "
-            "for street widths/grading.",
+            "Roadside geometry is generated from Yandex vmap3 (hd_road_surface_border free road edges swept with the "
+            "BeamNG.Earth sidewalk profile, hd_road_surface type=pedestrian, vegetation-lawn land cover; "
+            "hd_road_vegetation lawn recolours vegetated dividers/islands) by node/hd/export-glb.mjs; curb/sidewalk "
+            "carry per-vertex profile heights (heights_m).",
+            "No OSM road meshes, buildings or props are exported; only lawn land cover from the listed vmap3 layers "
+            "is included. Map buildings are only used internally for street widths/grading.",
             "glTF y=0 is the quantised terrain at the block centre; add vertical_datum_enu_m for ENU U / WGS84 height.",
         ]
     elif args.roads == "osm":
