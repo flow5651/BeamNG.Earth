@@ -51,6 +51,10 @@ SERVER = os.path.normpath(os.path.join(HERE, "..", "server"))
 if SERVER not in sys.path:
     sys.path.insert(0, SERVER)
 
+# HD road surface sits this far above the terrain triangles; adaptively raised per spot where the 2 m terrain mesh
+# creases could poke through a flat HD triangle (build_hd_layer).
+HD_BASE_LIFT = 0.025
+
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -78,8 +82,8 @@ def parse_args(argv=None):
     ap.add_argument("--hd-script", default=os.environ.get("BNGE_HD_EXPORT"),
                     help="path to node/hd/export-glb.mjs (default: ../beamng/node/hd/export-glb.mjs if present)")
     ap.add_argument("--hd-node", default="node", help="node executable for --hd-tiles (default: node)")
-    ap.add_argument("--hd-step", type=float, default=4.0,
-                    help="max HD triangle edge (m) used to subdivide before draping onto the terrain (default 4)")
+    ap.add_argument("--hd-step", type=float, default=1.5,
+                    help="max HD triangle edge (m) used to subdivide before draping onto the terrain (default 1.5)")
     ap.add_argument("--keep-sat", action="store_true", help="also save the raw rendered satellite JPEG beside the GLB")
     ap.add_argument("--verbose", action="store_true", help="show pipeline warnings and per-tile progress")
     ap.add_argument("--quiet", action="store_true")
@@ -261,7 +265,81 @@ def _subdivide_tri(a, b, c, max_edge, max_depth=14):
     return out
 
 
-def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
+def build_clearance_grid(surface_meshes, ground_y, half, res=0.5, dilate_cells=1):
+    """Grid (res m) of the road-surface top above the bare terrain (terrain plane + adaptive raise), for markings.
+
+    The marking vertices get this offset added to the terrain height (via clearance_at(E, N), bilinear), so a
+    marking stays ~3 cm above the actual asphalt triangle plane even where the flat road triangle spans a
+    terrain crease and lies above (or below) the 2 m terrain mesh. Outside the road the offset is zero.
+    """
+    import numpy as np
+    size = int(round(2.0 * half / res)) + 1
+    top_grid = np.full((size, size), -1e9, np.float32)
+    for md in surface_meshes:
+        if md is None:
+            continue
+        verts = md["verts"]
+        tri = md["tri"]
+        top_base = md["top_base"]
+        for i0, i1, i2 in tri:
+            x0, y0 = verts[i0]
+            x1, y1 = verts[i1]
+            x2, y2 = verts[i2]
+            r0, r1, r2 = float(top_base[i0]), float(top_base[i1]), float(top_base[i2])
+            minx, maxx = min(x0, x1, x2), max(x0, x1, x2)
+            miny, maxy = min(y0, y1, y2), max(y0, y1, y2)
+            ix0 = max(0, int(math.floor((minx + half) / res)))
+            ix1 = min(size - 1, int(math.ceil((maxx + half) / res)))
+            iy0 = max(0, int(math.floor((miny + half) / res)))
+            iy1 = min(size - 1, int(math.ceil((maxy + half) / res)))
+            if ix1 < ix0 or iy1 < iy0:
+                continue
+            den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if abs(den) < 1e-12:
+                continue
+            xs = -half + np.arange(ix0, ix1 + 1) * res
+            ys = -half + np.arange(iy0, iy1 + 1) * res
+            X, Y = np.meshgrid(xs, ys)
+            w0 = ((y1 - y2) * (X - x2) + (x2 - x1) * (Y - y2)) / den
+            w1 = ((y2 - y0) * (X - x2) + (x0 - x2) * (Y - y2)) / den
+            w2 = 1.0 - w0 - w1
+            inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
+            if not inside.any():
+                continue
+            vals = w0 * r0 + w1 * r1 + w2 * r2
+            sub = top_grid[iy0:iy1 + 1, ix0:ix1 + 1]
+            np.maximum(sub, np.where(inside, vals, -1e9), out=sub)
+    xs = -half + np.arange(size) * res
+    X, Y = np.meshgrid(xs, xs)
+    terrain_grid = np.asarray(ground_y(X, Y), np.float64).astype(np.float32)
+    covered = top_grid > -1e8
+    grid = np.where(covered, np.maximum(top_grid - terrain_grid, 0.0), 0.0).astype(np.float32)
+    for _ in range(dilate_cells):
+        g = grid.copy()
+        g[1:, :] = np.maximum(g[1:, :], grid[:-1, :])
+        g[:-1, :] = np.maximum(g[:-1, :], grid[1:, :])
+        g[:, 1:] = np.maximum(g[:, 1:], grid[:, :-1])
+        g[:, :-1] = np.maximum(g[:, :-1], grid[:, 1:])
+        grid = g
+
+    def clearance_at(E, N):
+        E = np.asarray(E, np.float64)
+        N = np.asarray(N, np.float64)
+        gx = np.clip((E + half) / res, 0.0, size - 1.0)
+        gy = np.clip((N + half) / res, 0.0, size - 1.0)
+        ix = np.minimum(np.floor(gx).astype(np.int64), size - 2)
+        iy = np.minimum(np.floor(gy).astype(np.int64), size - 2)
+        tx = gx - ix
+        ty = gy - iy
+        v = ((1 - ty) * (1 - tx) * grid[iy, ix] + (1 - ty) * tx * grid[iy, ix + 1]
+             + ty * (1 - tx) * grid[iy + 1, ix] + ty * tx * grid[iy + 1, ix + 1]).astype(np.float64)
+        # запас поверх полотна на случай билинейной погрешности между узлами сетки
+        return v + 0.01 * np.clip(v / 0.005, 0.0, 1.0)
+
+    return grid, clearance_at
+
+
+def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge, extra_ground=None):
     """One HD group (already triangulated in flat WGS84 lon/lat) -> draped ENU mesh in the GLB.
 
     Every vertex is projected with the exact geodetic tangent frame (same as the terrain),
@@ -272,7 +350,7 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
     pos_ll = np.asarray(group["positions"], np.float64)
     tris_in = np.asarray(group["indices"], np.int64).reshape(-1, 3)
     if not len(tris_in):
-        return None
+        return None, None
     e_arr, n_arr, _ = frame.geodetic_to_enu(pos_ll[:, 1], pos_ll[:, 0], 0.0)
     e_arr = np.asarray(e_arr, np.float64)
     n_arr = np.asarray(n_arr, np.float64)
@@ -302,7 +380,7 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
                 if ta_area > 1e-4:
                     tris_out.append((ta, tb, tc))
     if not tris_out:
-        return None
+        return None, None
     vmap = {}
     verts_en = []
     vlist = []
@@ -319,9 +397,60 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
                 verts_en.append(p)
             vlist.append(vi)
     verts_en = np.asarray(verts_en, np.float64)
-    ground_rel = np.asarray(ground_y(verts_en[:, 0], verts_en[:, 1]), np.float64)   # glTF y of the terrain surface
-    pos_g = np.stack([verts_en[:, 0], ground_rel + lift, -verts_en[:, 1]], axis=1)
     tri_idx = np.asarray(vlist, np.int64).reshape(-1, 3)
+    ground_rel = np.asarray(ground_y(verts_en[:, 0], verts_en[:, 1]), np.float64)   # glTF y of the terrain surface
+    inherited_max = 0.0
+    if extra_ground is not None:
+        inh = np.asarray(extra_ground(verts_en[:, 0], verts_en[:, 1]), np.float64)
+        inherited_max = float(inh.max()) if len(inh) else 0.0
+        ground_rel = ground_rel + inh
+    y_vert = ground_rel + lift
+
+    def base_ground(e, n):
+        g = np.asarray(ground_y(e, n), np.float64)
+        if extra_ground is not None:
+            g = g + np.asarray(extra_ground(e, n), np.float64)
+        return g
+
+    # Адаптивный запас над рельефом: между вершинами треугольник дороги плоский, а рельеф — кусочно-линейный
+    # на сетке 2 м, поэтому на перегибе рельеф может выступить сквозь полотно. Сэмплируем рельеф внутри
+    # каждого треугольника (барицентрическая сетка) и локально приподнимаем вершины, пока плоскость не
+    # окажется всюду выше рельефа. Одна-две итерации: подъём вершин только увеличивает плоскость соседей.
+    clearance_safety = 0.008
+    clearance_level = 10
+    bary = []
+    for bi in range(clearance_level + 1):
+        for bj in range(clearance_level + 1 - bi):
+            bary.append((bi / clearance_level, bj / clearance_level,
+                         1.0 - (bi + bj) / clearance_level))
+    bary = np.asarray(bary, np.float64)
+    base_y = y_vert.copy()
+    raised_tris_total = 0
+    chunk = 20000
+    for _pass in range(3):
+        any_raised = False
+        v_raise = np.zeros(len(y_vert), np.float64)
+        for start in range(0, len(tri_idx), chunk):
+            sl = tri_idx[start:start + chunk]
+            if not len(sl):
+                continue
+            tri_xy = verts_en[sl]                                  # (T, 3, 2)
+            samples_xy = np.einsum("bk,tkc->tbc", bary, tri_xy)    # (T, B, 2)
+            plane_y = np.einsum("bk,tk->tb", bary, y_vert[sl])     # (T, B)
+            terrain_y = base_ground(samples_xy[:, :, 0], samples_xy[:, :, 1])
+            poke = (terrain_y - plane_y).max(axis=1)
+            need = np.where(poke > 1e-4, poke + clearance_safety, 0.0)
+            if np.any(need > 0):
+                any_raised = True
+                if _pass == 0:
+                    raised_tris_total += int((need > 0).sum())
+                for k in range(3):
+                    np.maximum.at(v_raise, sl[:, k], need)
+        if not any_raised:
+            break
+        y_vert = y_vert + v_raise
+    extra_raise = y_vert - base_y
+    pos_g = np.stack([verts_en[:, 0], y_vert, -verts_en[:, 1]], axis=1)
     nrm = compute_normals(pos_g, tri_idx)
     uv = np.zeros((len(verts_en), 2), np.float64)
     mat_name = "hd_" + str(group.get("material") or key)
@@ -332,7 +461,7 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
         color, rough, metal = lk
     glb.material(mat_name, {"color": color, "roughness": rough, "metallic": metal})
     glb.add_mesh(f"hd_{key}", mat_name, pos_g, nrm, uv, tri_idx.reshape(-1).astype(np.uint32))
-    return {
+    stats = {
         "key": key,
         "material": mat_name,
         "source_material": group.get("material"),
@@ -341,11 +470,17 @@ def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
         "vertices": int(len(verts_en)),
         "area_m2": round(float(area_m2), 1),
         "lift_above_terrain_m": round(lift, 4),
+        "extra_clearance_max_m": round(float(extra_raise.max()), 4),
+        "extra_clearance_mean_m": round(float(extra_raise.mean()), 4),
+        "inherited_road_clearance_max_m": round(inherited_max, 4),
+        "raised_triangles": int(raised_tris_total),
         "bounds_enu_m": [float(verts_en[:, 0].min()), float(verts_en[:, 1].min()),
                          float(verts_en[:, 0].max()), float(verts_en[:, 1].max())],
         "y_min_m": float(pos_g[:, 1].min()),
         "y_max_m": float(pos_g[:, 1].max()),
     }
+    mesh_data = {"verts": verts_en, "tri": tri_idx, "raise": extra_raise, "top_base": ground_rel + extra_raise}
+    return stats, mesh_data
 
 
 class GlbBuilder:
@@ -668,18 +803,36 @@ def main(argv=None):
     if args.roads == "hd":
         # Yandex vmap3 HD surface + markings, exact ENU projection, clipped to the square, subdivided and
         # draped onto the same terrain triangles (base lift + per-group offset: markings above asphalt).
-        hd_base_lift = 0.025
         hd_groups = hd_data.get("groups") or {}
         hd_step = float(args.hd_step)
         if not (hd_step > 0):
             raise SystemExit("--hd-step must be > 0")
-        for key in sorted(hd_groups):
-            st = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, hd_base_lift, hd_step)
+        surface_keys = sorted(k for k in hd_groups if not k.startswith("markings_"))
+        marking_keys = sorted(k for k in hd_groups if k.startswith("markings_"))
+        surface_meshes = []
+        for key in surface_keys:
+            st, md = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, HD_BASE_LIFT, hd_step, None)
             if st is not None:
                 hd_stats.append(st)
                 total_road_tris += st["triangles"]
+                surface_meshes.append(md)
+        clearance_at = None
+        if marking_keys and surface_meshes:
+            _, clearance_at = build_clearance_grid(surface_meshes, ground_y, half)
+        for key in marking_keys:
+            st, md = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, HD_BASE_LIFT, hd_step,
+                                    clearance_at)
+            if st is not None:
+                hd_stats.append(st)
+                total_road_tris += st["triangles"]
+        hd_stats.sort(key=lambda s: s["key"])
         say("HD road layers: %d triangles, %s"
             % (total_road_tris, ", ".join(f"{s['key']}={s['triangles']}({s['area_m2']:.0f}m2)" for s in hd_stats)))
+        for s in hd_stats:
+            if s.get("extra_clearance_max_m", 0) > 0 or s.get("inherited_road_clearance_max_m", 0) > 0:
+                say("  clearance %s: +%.3f m max (mean %.4f), inherited %.3f m, raised tris %d"
+                    % (s["key"], s.get("extra_clearance_max_m", 0), s.get("extra_clearance_mean_m", 0),
+                       s.get("inherited_road_clearance_max_m", 0), s.get("raised_triangles", 0)))
     elif args.roads == "osm":
         # road / walk / deck / rail shapes of every tile, decoded from the pipeline's .cdae files
         for (tx, ty), res in tiles:
@@ -760,7 +913,9 @@ def main(argv=None):
             "skipped": hd_data.get("skipped"),
             "draped_onto_terrain": True,
             "subdivision_max_edge_m": float(args.hd_step),
-            "base_lift_above_terrain_m": 0.025,
+            "base_lift_above_terrain_m": float(HD_BASE_LIFT),
+            "adaptive_clearance_safety_m": 0.008,
+            "marking_clearance_margin_m": 0.025,
             "source_pipeline": "vmap3 WGS84 lon/lat -> geodesy.EnuFrame(lat, lon) -> clipped to the square -> "
                                "subdivided -> y = terrain mesh height + lift (same triangles as the relief)",
             "layers": hd_stats,
@@ -770,7 +925,8 @@ def main(argv=None):
         notes = [
             "Terrain relief is the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT).",
             "Road surface and markings are Yandex vmap3 HD geometry (hd_road_surface / hd_road_marking_l / "
-            "hd_road_marking_a), projected with geodesy.EnuFrame and draped onto the terrain triangles.",
+            "hd_road_marking_a), projected with geodesy.EnuFrame and draped onto the terrain triangles with "
+            "adaptive local clearance so the relief never pokes through the road surface.",
             "No OSM road meshes, buildings, props or vegetation are exported. Map buildings are only used internally "
             "for street widths/grading.",
             "glTF y=0 is the quantised terrain at the block centre; add vertical_datum_enu_m for ENU U / WGS84 height.",
