@@ -1,22 +1,33 @@
-"""Standalone terrain + road square (GLB) from the BeamNG.Earth pipeline.
+"""Standalone terrain + Yandex HD road square (GLB) from the BeamNG.Earth pipeline.
 
 Builds one 1024 m terrain block centred on ``--lat/--lon`` exactly as the game does
-(graded DEM heightmap, road grading, road-mesh tiles with markings, walkways and
-satellite ground photo) and writes a self-contained glTF 2.0 binary (.glb), its
-sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
+(graded DEM heightmap, road grading, satellite ground photo) and embeds the Yandex
+HD road network (vmap3 ``hd_road_surface`` + ``hd_road_marking_l/a``) into that
+relief: every HD vertex is projected with ``geodesy.EnuFrame(lat, lon)``, clipped
+to the square, subdivided and draped onto the drawn terrain triangles (asphalt
++2.5 cm, tram +3.5 cm, divider +3.7 cm, markings +5.5 cm).  No OSM road meshes
+and no buildings are exported.  Writes a self-contained glTF 2.0 binary (.glb),
+its sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
 
     python tools/export_land_glb.py --lat 56.860935 --lon 53.177611 ^
-        --out out/izhevsk/terrain-road.glb --map-server http://127.0.0.1:8787
+        --hd-tiles <vmap3 tiles dir> --out out/izhevsk/terrain-hd-road.glb ^
+        --map-server http://127.0.0.1:8787
+
+``--hd-tiles`` runs ``node node/hd/export-glb.mjs --wgs84 ...`` (the exporter from
+the research repo, ``--hd-script`` / ``$BNGE_HD_EXPORT`` overrides its path) to
+get WGS84 triangles; ``--hd-json`` takes a prebuilt ``hd-road-wgs84/1.0`` JSON.
+``--roads osm`` keeps the legacy OSM ``roads_tile``/``roadmesh`` road meshes,
+``--roads none`` exports terrain only.
 
 The map-data server (fork Yandex/OSM stream, BNE_MAP_SERVER) supplies roads,
 walkways, buildings (for street widths only; no buildings are exported) and
 land use.  Imagery is rendered by server/imagery.py (default source: yandex).
-Nothing is built on the side: this is the same blockworker / heightmap /
-roads.build_tile / roadmesh code path the game server uses.
+Terrain comes from the same blockworker / heightmap / grading path the game
+server uses.
 
 Outputs:
-  <out>.glb            terrain mesh + textured ground + road/walk/deck/rail meshes
-  <out>.json           origin, bbox, local ENU <-> glTF formula, heightmap params, stats
+  <out>.glb            terrain mesh + textured ground + draped HD surface/markings
+  <out>.json           origin, bbox, local ENU <-> glTF formula, heightmap params, HD stats
   <out>_heightmap.png  exact pipeline heightmap (1024 x 1024, 16-bit, row 0 = north)
 """
 from __future__ import annotations
@@ -29,6 +40,7 @@ import math
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
@@ -55,6 +67,19 @@ def parse_args(argv=None):
                     help="terrain mesh sample spacing in metres (default 2; heightmap stays 1 m)")
     ap.add_argument("--no-surface", action="store_true",
                     help="disable surface.py land cover (faster, but no inferred town sidewalks/widths)")
+    ap.add_argument("--roads", choices=("hd", "osm", "none"), default="hd",
+                    help="road geometry: hd = Yandex vmap3 HD network draped onto the relief (default); "
+                         "osm = legacy pipeline roads_tile meshes; none = terrain only")
+    ap.add_argument("--hd-json", default=None,
+                    help="pre-generated hd-road-wgs84/1.0 JSON (node node/hd/export-glb.mjs --wgs84 ...)")
+    ap.add_argument("--hd-tiles", default=None,
+                    help="directory with vmap3_*.bin tiles; runs the Node HD exporter to build --hd-json")
+    ap.add_argument("--hd-z", type=int, default=18, help="vmap3 zoom of --hd-tiles (default 18)")
+    ap.add_argument("--hd-script", default=os.environ.get("BNGE_HD_EXPORT"),
+                    help="path to node/hd/export-glb.mjs (default: ../beamng/node/hd/export-glb.mjs if present)")
+    ap.add_argument("--hd-node", default="node", help="node executable for --hd-tiles (default: node)")
+    ap.add_argument("--hd-step", type=float, default=4.0,
+                    help="max HD triangle edge (m) used to subdivide before draping onto the terrain (default 4)")
     ap.add_argument("--keep-sat", action="store_true", help="also save the raw rendered satellite JPEG beside the GLB")
     ap.add_argument("--verbose", action="store_true", help="show pipeline warnings and per-tile progress")
     ap.add_argument("--quiet", action="store_true")
@@ -87,6 +112,14 @@ def material_look(name):
         return (0.871, 0.871, 0.839, 1.0), 0.65, 0.0
     if "line_yellow" in n or "yellow" in n:
         return (0.863, 0.539, 0.027, 1.0), 0.65, 0.0
+    if "marking_blue" in n:
+        return (0.0284, 0.1589, 0.6308, 1.0), 0.65, 0.0
+    if "marking_red" in n:
+        return (0.6867, 0.0703, 0.0603, 1.0), 0.65, 0.0
+    if n == "road_median":
+        return (0.2705, 0.2789, 0.2542, 1.0), 0.90, 0.0
+    if n == "tram_bed":
+        return (0.1329, 0.1413, 0.1384, 1.0), 0.90, 0.0
     if "asphalt" in n:
         return (0.0437, 0.0482, 0.0545, 1.0), 0.92, 0.0
     if "cobble" in n or "cobblestone" in n or "sett" in n or "brick" in n:
@@ -150,6 +183,169 @@ def add_glb_mesh(glb, name, material_name, pos, uvs, tris, material_lookup, norm
     mat = material_lookup(material_name)
     glb.add_mesh(name, mat["name"], pos32, normals, uv32, idx)
     return len(tris)
+
+
+def _clip_poly_rect(poly, xmin, ymin, xmax, ymax):
+    """Sutherland-Hodgman: convex polygon [(E, N), ...] clipped to an axis-aligned rectangle."""
+    eps = 1e-9
+    out = list(poly)
+
+    def clip(inside, intersect):
+        nonlocal out
+        if not out:
+            return
+        res = []
+        n = len(out)
+        for i in range(n):
+            cur = out[i]
+            prev = out[(i - 1) % n]
+            ci, pi = inside(cur), inside(prev)
+            if ci:
+                if not pi:
+                    res.append(intersect(prev, cur))
+                res.append(cur)
+            elif pi:
+                res.append(intersect(prev, cur))
+        out = res
+
+    def ix(x0):
+        def f(a, b):
+            d = b[0] - a[0]
+            if abs(d) < 1e-15:
+                return (x0, a[1])
+            t = (x0 - a[0]) / d
+            return (x0, a[1] + t * (b[1] - a[1]))
+        return f
+
+    def iy(y0):
+        def f(a, b):
+            d = b[1] - a[1]
+            if abs(d) < 1e-15:
+                return (a[0], y0)
+            t = (y0 - a[1]) / d
+            return (a[0] + t * (b[0] - a[0]), y0)
+        return f
+
+    clip(lambda p: p[0] >= xmin - eps, ix(xmin))
+    clip(lambda p: p[0] <= xmax + eps, ix(xmax))
+    clip(lambda p: p[1] >= ymin - eps, iy(ymin))
+    clip(lambda p: p[1] <= ymax + eps, iy(ymax))
+    return out
+
+
+def _subdivide_tri(a, b, c, max_edge, max_depth=14):
+    """Split a CCW ENU triangle at the longest-edge midpoints until every edge <= max_edge."""
+    out = []
+    stack = [(a, b, c, 0)]
+    while stack:
+        a, b, c, d = stack.pop()
+        lab = math.hypot(b[0] - a[0], b[1] - a[1])
+        lbc = math.hypot(c[0] - b[0], c[1] - b[1])
+        lca = math.hypot(a[0] - c[0], a[1] - c[1])
+        m = max(lab, lbc, lca)
+        if m <= max_edge or d >= max_depth:
+            out.append((a, b, c))
+            continue
+        if lab >= lbc and lab >= lca:
+            mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+            stack.append((mid, b, c, d + 1))
+            stack.append((a, mid, c, d + 1))
+        elif lbc >= lca:
+            mid = ((b[0] + c[0]) * 0.5, (b[1] + c[1]) * 0.5)
+            stack.append((a, mid, c, d + 1))
+            stack.append((a, b, mid, d + 1))
+        else:
+            mid = ((c[0] + a[0]) * 0.5, (c[1] + a[1]) * 0.5)
+            stack.append((mid, b, c, d + 1))
+            stack.append((a, b, mid, d + 1))
+    return out
+
+
+def build_hd_layer(glb, key, group, frame, half, ground_y, base_lift, max_edge):
+    """One HD group (already triangulated in flat WGS84 lon/lat) -> draped ENU mesh in the GLB.
+
+    Every vertex is projected with the exact geodetic tangent frame (same as the terrain),
+    clipped to the block square, subdivided so triangles follow the relief, and put
+    ``base_lift + y_offset_m`` above the terrain surface at that point.
+    """
+    import numpy as np
+    pos_ll = np.asarray(group["positions"], np.float64)
+    tris_in = np.asarray(group["indices"], np.int64).reshape(-1, 3)
+    if not len(tris_in):
+        return None
+    e_arr, n_arr, _ = frame.geodetic_to_enu(pos_ll[:, 1], pos_ll[:, 0], 0.0)
+    e_arr = np.asarray(e_arr, np.float64)
+    n_arr = np.asarray(n_arr, np.float64)
+    lift = float(base_lift) + float(group.get("y_offset_m", 0.0))
+    rect = (-half, -half, half, half)
+    tris_out = []
+    for i0, i1, i2 in tris_in:
+        pts = [(float(e_arr[i0]), float(n_arr[i0])),
+               (float(e_arr[i1]), float(n_arr[i1])),
+               (float(e_arr[i2]), float(n_arr[i2]))]
+        es = (pts[0][0], pts[1][0], pts[2][0])
+        ns = (pts[0][1], pts[1][1], pts[2][1])
+        if max(es) < rect[0] or min(es) > rect[2] or max(ns) < rect[1] or min(ns) > rect[3]:
+            continue
+        poly = _clip_poly_rect(pts, *rect)
+        if len(poly) < 3:
+            continue
+        for k in range(1, len(poly) - 1):
+            a, b, c = poly[0], poly[k], poly[k + 1]
+            area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if abs(area) < 1e-7:
+                continue
+            if area < 0:
+                b, c = c, b
+            for ta, tb, tc in _subdivide_tri(a, b, c, max_edge):
+                ta_area = 0.5 * ((tb[0] - ta[0]) * (tc[1] - ta[1]) - (tb[1] - ta[1]) * (tc[0] - ta[0]))
+                if ta_area > 1e-4:
+                    tris_out.append((ta, tb, tc))
+    if not tris_out:
+        return None
+    vmap = {}
+    verts_en = []
+    vlist = []
+    indices = []
+    area_m2 = 0.0
+    for a, b, c in tris_out:
+        area_m2 += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+        for p in (a, b, c):
+            k = (round(p[0], 4), round(p[1], 4))
+            vi = vmap.get(k)
+            if vi is None:
+                vi = len(verts_en)
+                vmap[k] = vi
+                verts_en.append(p)
+            vlist.append(vi)
+    verts_en = np.asarray(verts_en, np.float64)
+    ground_rel = np.asarray(ground_y(verts_en[:, 0], verts_en[:, 1]), np.float64)   # glTF y of the terrain surface
+    pos_g = np.stack([verts_en[:, 0], ground_rel + lift, -verts_en[:, 1]], axis=1)
+    tri_idx = np.asarray(vlist, np.int64).reshape(-1, 3)
+    nrm = compute_normals(pos_g, tri_idx)
+    uv = np.zeros((len(verts_en), 2), np.float64)
+    mat_name = "hd_" + str(group.get("material") or key)
+    lk = material_look(str(group.get("material") or key))
+    if lk is None:
+        color, rough, metal = (0.35, 0.35, 0.35, 1.0), 0.85, 0.0
+    else:
+        color, rough, metal = lk
+    glb.material(mat_name, {"color": color, "roughness": rough, "metallic": metal})
+    glb.add_mesh(f"hd_{key}", mat_name, pos_g, nrm, uv, tri_idx.reshape(-1).astype(np.uint32))
+    return {
+        "key": key,
+        "material": mat_name,
+        "source_material": group.get("material"),
+        "features": int(group.get("features", 0)),
+        "triangles": int(len(tri_idx)),
+        "vertices": int(len(verts_en)),
+        "area_m2": round(float(area_m2), 1),
+        "lift_above_terrain_m": round(lift, 4),
+        "bounds_enu_m": [float(verts_en[:, 0].min()), float(verts_en[:, 1].min()),
+                         float(verts_en[:, 0].max()), float(verts_en[:, 1].max())],
+        "y_min_m": float(pos_g[:, 1].min()),
+        "y_max_m": float(pos_g[:, 1].max()),
+    }
 
 
 class GlbBuilder:
@@ -311,6 +507,35 @@ def main(argv=None):
 
     half = heightmap.SIZE * heightmap.SQUARE / 2.0          # 512 m
     side = 2.0 * half                                       # 1024 m
+
+    # --- Yandex HD road network (vmap3 hd_road_surface + markings), WGS84 geometry -----------------------------
+    hd_data = None
+    hd_json_path = None
+    if args.roads == "hd":
+        hd_json_path = os.path.abspath(args.hd_json) if args.hd_json else None
+        if hd_json_path is None:
+            if not args.hd_tiles:
+                raise SystemExit("--roads hd needs --hd-tiles <vmap3 tiles dir> (or a prebuilt --hd-json); "
+                                 "use --roads osm for the legacy OSM road meshes")
+            script = args.hd_script
+            if not script:
+                guess = os.path.normpath(os.path.join(HERE, "..", "..", "beamng", "node", "hd", "export-glb.mjs"))
+                script = guess if os.path.exists(guess) else None
+            if not script or not os.path.exists(script):
+                raise SystemExit("HD exporter node/hd/export-glb.mjs not found; pass --hd-script <path> or --hd-json")
+            hd_json_path = os.path.join(work_dir, "hd-road.wgs84.json")
+            cmd = [args.hd_node, script, "--dir", os.path.abspath(args.hd_tiles), "--z", str(args.hd_z),
+                   "--at", f"{lon},{lat}", "--size", f"{side:.3f}", "--wgs84", hd_json_path]
+            say("HD road export: " + " ".join(cmd))
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL if args.quiet else None)
+        with open(hd_json_path, encoding="utf-8") as f:
+            hd_data = json.load(f)
+        say("HD road geometry: %d groups, %d triangles, %d features (%s)"
+            % (len(hd_data.get("groups") or {}),
+               sum(int(g.get("triangles", 0)) for g in (hd_data.get("groups") or {}).values()),
+               sum(int(g.get("features", 0)) for g in (hd_data.get("groups") or {}).values()),
+               os.path.basename(hd_json_path)))
+
     say("terrain heightmap %dx%d (quantum search)" % (heightmap.SIZE, heightmap.SIZE))
     keep = {}
     t0 = time.time()
@@ -322,25 +547,26 @@ def main(argv=None):
     say("terrain ready in %.1fs: relief %.2f m, q=1/%.0f m, zBase=%.2f, maxHeight=%.1f"
         % (time.time() - t0, float(u.max() - u.min()), 1.0 / q_used, z_base, max_height))
 
-    # --- road tiles covering the block -------------------------------------------------------------------------
-    t0 = time.time()
+    # --- OSM road tiles covering the block (legacy --roads osm; HD uses vmap3 geometry instead) ----------------
     tiles = []
-    tx0 = int(math.floor(-half / roadsmod.TILE))
-    tx1 = int(math.ceil(half / roadsmod.TILE))
-    ty0 = tx0
-    ty1 = tx1
-    vfs_dir = "/temp/bne-land-export"
-    total_tiles = (tx1 - tx0) * (ty1 - ty0)
-    n_tile = 0
-    for tx in range(tx0, tx1):
-        for ty in range(ty0, ty1):
-            n_tile += 1
-            res = blockworker.roads_tile(aid, lat, lon, zoom, tx, ty, raw_dir, vfs_dir,
-                                         True, blockworker_DETAIL_LIFT(), False, False, True, q_used, False,
-                                         wear=0)
-            tiles.append(((tx, ty), res))
-            say("road tile %d/%d (%d,%d) -> %d chunks" % (n_tile, total_tiles, tx, ty, int(res[1])))
-    say("road tiles ready in %.1fs" % (time.time() - t0))
+    if args.roads == "osm":
+        t0 = time.time()
+        tx0 = int(math.floor(-half / roadsmod.TILE))
+        tx1 = int(math.ceil(half / roadsmod.TILE))
+        ty0 = tx0
+        ty1 = tx1
+        vfs_dir = "/temp/bne-land-export"
+        total_tiles = (tx1 - tx0) * (ty1 - ty0)
+        n_tile = 0
+        for tx in range(tx0, tx1):
+            for ty in range(ty0, ty1):
+                n_tile += 1
+                res = blockworker.roads_tile(aid, lat, lon, zoom, tx, ty, raw_dir, vfs_dir,
+                                             True, blockworker_DETAIL_LIFT(), False, False, True, q_used, False,
+                                             wear=0)
+                tiles.append(((tx, ty), res))
+                say("road tile %d/%d (%d,%d) -> %d chunks" % (n_tile, total_tiles, tx, ty, int(res[1])))
+        say("road tiles ready in %.1fs" % (time.time() - t0))
 
     # --- satellite ground photo --------------------------------------------------------------------------------
     t0 = time.time()
@@ -395,6 +621,27 @@ def main(argv=None):
     hgrid = ((1 - ty_) * (1 - tx_) * hh[np.ix_(iy0, ix0)] + (1 - ty_) * tx_ * hh[np.ix_(iy0, ix1)]
              + ty_ * (1 - tx_) * hh[np.ix_(iy1, ix0)] + ty_ * tx_ * hh[np.ix_(iy1, ix1)])
     z0 = float(hh[heightmap.SIZE // 2, heightmap.SIZE // 2])   # vertical datum: quantised ground at block centre
+    grid_step = side / (n - 1)                                 # actual spacing of xs/ys (uniform)
+
+    def ground_y(E, N):
+        """Terrain mesh height (glTF y = U - z0) at ENU points, exactly on the drawn triangles."""
+        E = np.asarray(E, np.float64)
+        N = np.asarray(N, np.float64)
+        gx = np.clip((E + half) / grid_step, 0.0, n - 1.0)
+        gy = np.clip((N + half) / grid_step, 0.0, n - 1.0)
+        ix = np.minimum(np.floor(gx).astype(np.int64), n - 2)
+        iy = np.minimum(np.floor(gy).astype(np.int64), n - 2)
+        tx = gx - ix
+        ty = gy - iy
+        h00 = hgrid[iy, ix]
+        h10 = hgrid[iy, ix + 1]
+        h01 = hgrid[iy + 1, ix]
+        h11 = hgrid[iy + 1, ix + 1]
+        # terrain triangles are (v00, v10, v01) and (v10, v11, v01): interpolate on their planes, not bilinear
+        h1 = h00 + tx * (h10 - h00) + ty * (h01 - h00)
+        h2 = h11 + (1.0 - tx) * (h01 - h11) + (1.0 - ty) * (h10 - h11)
+        return np.where(tx + ty <= 1.0, h1, h2) - z0
+
     XX, YY = np.meshgrid(xs, ys)                              # [j, i], j south->north
     pos = np.stack([XX, hgrid - z0, -YY], axis=-1).reshape(-1, 3).astype(np.float32)
     uv = np.stack([(XX + half) / side, (half - YY) / side], axis=-1).reshape(-1, 2).astype(np.float32)
@@ -414,56 +661,75 @@ def main(argv=None):
     say("terrain mesh: %d samples (%g m step), %d triangles, relief y %.2f..%.2f m (datum %.2f m ENU)"
         % (n * n, step, terrain_tris, float(hgrid.min() - z0), float(hgrid.max() - z0), z0))
 
-    # road / walk / deck / rail shapes of every tile, decoded from the pipeline's .cdae files
+    # --- road geometry ------------------------------------------------------------------------------------------
     tile_records = []
+    hd_stats = []
     total_road_tris = 0
-    for (tx, ty), res in tiles:
-        meta_name = f"roads_{aid}_{tx}_{ty}.json"
-        meta_path = os.path.join(raw_dir, meta_name)
-        if not os.path.exists(meta_path):
-            continue
-        with open(meta_path, encoding="utf-8") as f:
-            data = json.load(f)
-        tile_records.append({"tile": [tx, ty], "bbox_enu_m": list(roadsmod.tile_bbox(tx, ty)),
-                             "parts": sorted(k for k, v in data.items() if isinstance(v, dict) and "shape" in v)})
-        for key in ("road", "walk", "deck", "tunnel", "rail", "rail2", "rail3"):
-            entry = data.get(key)
-            if not isinstance(entry, dict) or not entry.get("shape"):
+    if args.roads == "hd":
+        # Yandex vmap3 HD surface + markings, exact ENU projection, clipped to the square, subdivided and
+        # draped onto the same terrain triangles (base lift + per-group offset: markings above asphalt).
+        hd_base_lift = 0.025
+        hd_groups = hd_data.get("groups") or {}
+        hd_step = float(args.hd_step)
+        if not (hd_step > 0):
+            raise SystemExit("--hd-step must be > 0")
+        for key in sorted(hd_groups):
+            st = build_hd_layer(glb, key, hd_groups[key], frame, half, ground_y, hd_base_lift, hd_step)
+            if st is not None:
+                hd_stats.append(st)
+                total_road_tris += st["triangles"]
+        say("HD road layers: %d triangles, %s"
+            % (total_road_tris, ", ".join(f"{s['key']}={s['triangles']}({s['area_m2']:.0f}m2)" for s in hd_stats)))
+    elif args.roads == "osm":
+        # road / walk / deck / rail shapes of every tile, decoded from the pipeline's .cdae files
+        for (tx, ty), res in tiles:
+            meta_name = f"roads_{aid}_{tx}_{ty}.json"
+            meta_path = os.path.join(raw_dir, meta_name)
+            if not os.path.exists(meta_path):
                 continue
-            shape_path = os.path.join(raw_dir, os.path.basename(entry["shape"]))
-            if not os.path.exists(shape_path):
-                continue
-            shape = cdae.read(shape_path)
-            geo = cdae.drawn_triangles([m for m in shape["meshes"] if m["type"] == 0])
-            if geo is None:
-                continue
-            P, UV, T, M = geo
-            P = np.asarray(P, np.float64).copy()
-            origin = entry.get("pos", [0.0, 0.0, 0.0])
-            P[:, 0] += float(origin[0])
-            P[:, 1] += float(origin[1])
-            names = [m["name"] for m in shape["materials"]]
-            for k, mname in enumerate(names):
-                lk = material_lookup(mname)
-                if lk is None:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+            tile_records.append({"tile": [tx, ty], "bbox_enu_m": list(roadsmod.tile_bbox(tx, ty)),
+                                 "parts": sorted(k for k, v in data.items() if isinstance(v, dict) and "shape" in v)})
+            for key in ("road", "walk", "deck", "tunnel", "rail", "rail2", "rail3"):
+                entry = data.get(key)
+                if not isinstance(entry, dict) or not entry.get("shape"):
                     continue
-                sel = M == k
-                if not sel.any():
+                shape_path = os.path.join(raw_dir, os.path.basename(entry["shape"]))
+                if not os.path.exists(shape_path):
                     continue
-                tri = T[sel]
-                used_v, inv = np.unique(tri.reshape(-1), return_inverse=True)
-                Pw = P[used_v]
-                UVw = np.asarray(UV, np.float64)[used_v]
-                tri_w = inv.reshape(-1, 3)
-                # ENU (E, N, U) -> glTF (x=E, y=U-z0, z=-N); proper rotation keeps CCW winding
-                pos_g = np.stack([Pw[:, 0], Pw[:, 2] - z0, -Pw[:, 1]], axis=1)
-                nrm_g = compute_normals(pos_g, tri_w)
-                glb.add_mesh(f"{key}__{tx}_{ty}__{mname}", mat_stats[mname]["name"], pos_g, nrm_g, UVw, tri_w.reshape(-1))
-                mat_stats[mname]["triangles"] += int(len(tri_w))
-                mat_stats[mname]["vertices"] += int(len(used_v))
-                total_road_tris += int(len(tri_w))
-    say("road layers: %d triangles, materials: %s"
-        % (total_road_tris, ", ".join(f"{k}={v['triangles']}" for k, v in mat_stats.items() if v)))
+                shape = cdae.read(shape_path)
+                geo = cdae.drawn_triangles([m for m in shape["meshes"] if m["type"] == 0])
+                if geo is None:
+                    continue
+                P, UV, T, M = geo
+                P = np.asarray(P, np.float64).copy()
+                origin = entry.get("pos", [0.0, 0.0, 0.0])
+                P[:, 0] += float(origin[0])
+                P[:, 1] += float(origin[1])
+                names = [m["name"] for m in shape["materials"]]
+                for k, mname in enumerate(names):
+                    lk = material_lookup(mname)
+                    if lk is None:
+                        continue
+                    sel = M == k
+                    if not sel.any():
+                        continue
+                    tri = T[sel]
+                    used_v, inv = np.unique(tri.reshape(-1), return_inverse=True)
+                    Pw = P[used_v]
+                    UVw = np.asarray(UV, np.float64)[used_v]
+                    tri_w = inv.reshape(-1, 3)
+                    # ENU (E, N, U) -> glTF (x=E, y=U-z0, z=-N); proper rotation keeps CCW winding
+                    pos_g = np.stack([Pw[:, 0], Pw[:, 2] - z0, -Pw[:, 1]], axis=1)
+                    nrm_g = compute_normals(pos_g, tri_w)
+                    glb.add_mesh(f"{key}__{tx}_{ty}__{mname}", mat_stats[mname]["name"], pos_g, nrm_g, UVw,
+                                 tri_w.reshape(-1))
+                    mat_stats[mname]["triangles"] += int(len(tri_w))
+                    mat_stats[mname]["vertices"] += int(len(used_v))
+                    total_road_tris += int(len(tri_w))
+        say("road layers: %d triangles, materials: %s"
+            % (total_road_tris, ", ".join(f"{k}={v['triangles']}" for k, v in mat_stats.items() if v)))
 
     # copy heightmap PNG beside the GLB
     hm_out = os.path.join(out_dir, stem + "_heightmap.png")
@@ -479,10 +745,65 @@ def main(argv=None):
     kx = 100.0 / float(np.asarray(lo_e)[0] - lon)
     ky = 100.0 / float(np.asarray(la_e)[1] - lat)
     elev_origin = float(elev(np.array([lat]), np.array([lon]))[0])
+    if args.roads == "hd":
+        roads_block = {
+            "mode": "hd",
+            "source": hd_data.get("source", "yandex-vmap3 hd_road_surface + hd_road_marking_l/a"),
+            "attribution": hd_data.get("attribution"),
+            "geometry_json": os.path.basename(hd_json_path) if hd_json_path else None,
+            "zoom": hd_data.get("zoom"),
+            "tiles_read": hd_data.get("tiles_read"),
+            "features": hd_data.get("features"),
+            "surface_types_seen": hd_data.get("surface_types_seen"),
+            "marking_colors": hd_data.get("marking_colors"),
+            "marking_widths_cm": hd_data.get("marking_widths_cm"),
+            "skipped": hd_data.get("skipped"),
+            "draped_onto_terrain": True,
+            "subdivision_max_edge_m": float(args.hd_step),
+            "base_lift_above_terrain_m": 0.025,
+            "source_pipeline": "vmap3 WGS84 lon/lat -> geodesy.EnuFrame(lat, lon) -> clipped to the square -> "
+                               "subdivided -> y = terrain mesh height + lift (same triangles as the relief)",
+            "layers": hd_stats,
+            "total_triangles": int(total_road_tris),
+        }
+        layer_list = ["terrain"] + ["hd_" + s["key"] for s in hd_stats]
+        notes = [
+            "Terrain relief is the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT).",
+            "Road surface and markings are Yandex vmap3 HD geometry (hd_road_surface / hd_road_marking_l / "
+            "hd_road_marking_a), projected with geodesy.EnuFrame and draped onto the terrain triangles.",
+            "No OSM road meshes, buildings, props or vegetation are exported. Map buildings are only used internally "
+            "for street widths/grading.",
+            "glTF y=0 is the quantised terrain at the block centre; add vertical_datum_enu_m for ENU U / WGS84 height.",
+        ]
+    elif args.roads == "osm":
+        roads_block = {
+            "mode": "osm",
+            "tiles": tile_records,
+            "roof_style": "pipeline roadmesh (asphalt, markings, sidewalks, shoulders); road wear and puddles off",
+            "materials": {k: v for k, v in mat_stats.items() if v},
+            "total_triangles": int(total_road_tris),
+        }
+        layer_list = ["terrain", "road_surface", "road_markings", "sidewalks", "shoulders", "decks", "rail"]
+        notes = [
+            "Terrain relief and road heights are the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT).",
+            "No buildings, props or vegetation are exported. Map buildings are only used internally for street widths.",
+            "glTF y=0 is the quantised terrain at the block centre; add vertical_datum_enu_m for ENU U / WGS84 height.",
+        ]
+    else:
+        roads_block = {"mode": "none", "total_triangles": 0}
+        layer_list = ["terrain"]
+        notes = ["Terrain only; no road meshes are exported."]
+    gen_parts = ["blockworker", "heightmap"]
+    if args.roads == "hd":
+        gen_parts += ["hd_road(vmap3)", "imagery"]
+    elif args.roads == "osm":
+        gen_parts += ["roads_tile", "roadmesh", "imagery"]
+    else:
+        gen_parts += ["imagery"]
     sidecar = {
         "format": "bne-land-glb/1.0",
         "glb": os.path.basename(out_path),
-        "generator": "BeamNG.Earth tools/export_land_glb.py (blockworker + heightmap + roads_tile + roadmesh + imagery)",
+        "generator": "BeamNG.Earth tools/export_land_glb.py (" + " + ".join(gen_parts) + ")",
         "origin": {"lat": lat, "lon": lon, "enu_frame": "geodesy.EnuFrame(lat, lon) tangent plane"},
         "square": {
             "side_m": side,
@@ -525,19 +846,10 @@ def main(argv=None):
             "min_y_m": float(hgrid.min() - z0),
             "max_y_m": float(hgrid.max() - z0),
         },
-        "roads": {
-            "tiles": tile_records,
-            "roof_style": "pipeline roadmesh (asphalt, markings, sidewalks, shoulders); road wear and puddles off",
-            "materials": {k: v for k, v in mat_stats.items() if v},
-            "total_triangles": int(total_road_tris),
-        },
-        "layers": ["terrain", "road_surface", "road_markings", "sidewalks", "shoulders", "decks", "rail"],
+        "roads": roads_block,
+        "layers": layer_list,
         "buildings": False,
-        "notes": [
-            "Terrain relief and road heights are the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT).",
-            "No buildings, props or vegetation are exported. Map buildings are only used internally for street widths.",
-            "glTF y=0 is the quantised terrain at the block centre; add vertical_datum_enu_m for ENU U / WGS84 height.",
-        ],
+        "notes": notes,
     }
     json_path = os.path.join(out_dir, stem + ".json")
     with open(json_path, "w", encoding="utf-8") as f:
