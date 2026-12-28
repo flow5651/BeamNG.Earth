@@ -3,11 +3,14 @@
 Builds one 1024 m terrain block centred on ``--lat/--lon`` exactly as the game does
 (graded DEM heightmap, road grading, satellite ground photo) and embeds the Yandex
 HD road network (vmap3 ``hd_road_surface`` + ``hd_road_marking_l/a``) into that
-relief: every HD vertex is projected with ``geodesy.EnuFrame(lat, lon)``, clipped
-to the square, subdivided and draped onto the drawn terrain triangles (asphalt
-+2.5 cm, tram +3.5 cm, divider +3.7 cm, markings +5.5 cm).  No OSM road meshes
-and no buildings are exported.  Writes a self-contained glTF 2.0 binary (.glb),
-its sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
+relief: the terrain is first graded to the whole HD road corridor (both
+carriageways, median and tram averaged to one smooth cross-section height and
+blended into the surrounding terrain over shoulders), then every HD vertex is
+projected with ``geodesy.EnuFrame(lat, lon)``, clipped to the square, subdivided
+and draped onto the drawn terrain triangles (asphalt +2.5 cm, tram +3.5 cm,
+divider +3.7 cm, markings +5.5 cm) with adaptive local clearance.  No OSM road
+meshes and no buildings are exported.  Writes a self-contained glTF 2.0 binary
+(.glb), its sidecar georeference JSON and the pipeline's 16-bit heightmap PNG.
 
     python tools/export_land_glb.py --lat 56.860935 --lon 53.177611 ^
         --hd-tiles <vmap3 tiles dir> --out out/izhevsk/terrain-hd-road.glb ^
@@ -84,6 +87,12 @@ def parse_args(argv=None):
     ap.add_argument("--hd-node", default="node", help="node executable for --hd-tiles (default: node)")
     ap.add_argument("--hd-step", type=float, default=1.5,
                     help="max HD triangle edge (m) used to subdivide before draping onto the terrain (default 1.5)")
+    ap.add_argument("--no-hd-grade", action="store_true",
+                    help="skip grading the terrain to the whole HD road corridor (roads will follow the raw DEM/OSM grading)")
+    ap.add_argument("--hd-grade-radius", type=float, default=55.0,
+                    help="disk radius (m) for averaging the graded ground across the HD road corridor (default 55)")
+    ap.add_argument("--hd-grade-blend", type=float, default=25.0,
+                    help="cut/fill blend distance (m) from the HD corridor to the surrounding terrain (default 25)")
     ap.add_argument("--keep-sat", action="store_true", help="also save the raw rendered satellite JPEG beside the GLB")
     ap.add_argument("--verbose", action="store_true", help="show pipeline warnings and per-tile progress")
     ap.add_argument("--quiet", action="store_true")
@@ -263,6 +272,112 @@ def _subdivide_tri(a, b, c, max_edge, max_depth=14):
             stack.append((mid, b, c, d + 1))
             stack.append((a, b, mid, d + 1))
     return out
+
+
+def grade_hd_corridor(u, hd_data, frame, half, radius_m=55.0, blend_m=25.0):
+    """Grade the terrain heightfield to the whole HD road corridor (all carriageways + median + tram).
+
+    The pipeline's OSM grading only flattens the OSM road strips: a wide Yandex HD avenue (two
+    carriageways with a median, often wider than the OSM way) otherwise sits on the raw DEM slope,
+    giving bumps and a big height difference between the two sides of one road.
+
+    Here the HD road surfaces are rasterized into a mask; the target height is the average of the
+    current ground over the mask points within ``radius_m`` (larger than the corridor width, so both
+    carriageways and the median average to the same cross-section height and bumps are smoothed
+    along the road), and the terrain is replaced by that target inside the mask and blended back to
+    the surrounding ground over ``blend_m`` (cut/fill shoulders).
+    """
+    import numpy as np
+    from PIL import Image, ImageDraw
+    size = int(u.shape[1])
+    square = 2.0 * half / size
+    scale = 1.0 / square
+    img = Image.new("L", (size, int(u.shape[0])), 0)
+    draw = ImageDraw.Draw(img)
+    ntri = 0
+    for key, group in (hd_data.get("groups") or {}).items():
+        if key.startswith("markings_"):
+            continue
+        pos_ll = np.asarray(group["positions"], np.float64)
+        idx = np.asarray(group["indices"], np.int64).reshape(-1, 3)
+        if not len(idx):
+            continue
+        e_arr, n_arr, _ = frame.geodetic_to_enu(pos_ll[:, 1], pos_ll[:, 0], 0.0)
+        e_arr = np.asarray(e_arr, np.float64)
+        n_arr = np.asarray(n_arr, np.float64)
+        px = (e_arr + half) * scale
+        py = (n_arr + half) * scale
+        for i0, i1, i2 in idx:
+            draw.polygon([(float(px[i0]), float(py[i0])), (float(px[i1]), float(py[i1])),
+                          (float(px[i2]), float(py[i2]))], fill=255)
+            ntri += 1
+    mask = np.asarray(img) > 0
+    if not mask.any():
+        return u, {"applied": False, "reason": "empty mask"}
+    try:
+        from scipy.ndimage import binary_dilation, distance_transform_edt
+        from scipy.signal import fftconvolve
+    except Exception:
+        binary_dilation = distance_transform_edt = fftconvolve = None
+    if binary_dilation is not None:
+        mask = binary_dilation(mask, iterations=1)
+    else:
+        m = mask
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            mask = mask | np.roll(m, (dy, dx), axis=(0, 1))
+    r = int(math.ceil(radius_m * scale))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    kernel = ((xx * xx + yy * yy) <= (radius_m * scale) ** 2).astype(np.float64)
+    if fftconvolve is not None:
+        num = fftconvolve(u * mask, kernel, mode="same")
+        den = fftconvolve(mask.astype(np.float64), kernel, mode="same")
+    else:
+        # numpy FFT fallback (zero-padded linear convolution, 'same' crop)
+        hh_, ww_ = u.shape
+        kh, kw = kernel.shape
+        fh = 1 << int(math.ceil(math.log2(hh_ + kh - 1)))
+        fw = 1 << int(math.ceil(math.log2(ww_ + kw - 1)))
+        def conv(a):
+            ap = np.zeros((fh, fw), np.float64)
+            ap[:hh_, :ww_] = a
+            kp = np.zeros((fh, fw), np.float64)
+            kp[:kh, :kw] = kernel
+            full = np.fft.irfft2(np.fft.rfft2(ap) * np.fft.rfft2(kp), s=(fh, fw))
+            return full[r:r + hh_, r:r + ww_]
+        num = conv(u * mask)
+        den = conv(mask.astype(np.float64))
+    target = np.where(den > 1e-9, num / np.maximum(den, 1e-9), u)
+    if distance_transform_edt is not None:
+        dist_m = distance_transform_edt(~mask) * square
+    else:
+        dist_m = np.zeros(u.shape, np.float64)
+        cur = mask.copy()
+        for d in range(1, int(math.ceil(blend_m / square)) + 1):
+            nxt = cur.copy()
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                nxt = nxt | np.roll(cur, (dy, dx), axis=(0, 1))
+            ring = nxt & ~cur
+            dist_m[ring] = d * square
+            cur = nxt
+        dist_m[~mask & (cur == False)] = blend_m + square  # noqa: E712
+        dist_m[dist_m == 0] = blend_m + square
+        dist_m[mask] = 0.0
+    s = np.clip(dist_m / float(blend_m), 0.0, 1.0)
+    w = np.where(mask, 1.0, 1.0 - s * s * (3.0 - 2.0 * s))
+    out = u + (target - u) * w
+    diff = np.abs(out - u)
+    stats = {
+        "applied": True,
+        "method": "disk average of the ground over the HD surface mask (both carriageways + median + tram), "
+                  "smoothstep blend to the surrounding terrain",
+        "mask_area_m2": round(float(mask.sum()) * square * square, 1),
+        "surface_triangles": int(ntri),
+        "disk_radius_m": float(radius_m),
+        "blend_width_m": float(blend_m),
+        "max_change_m": round(float(diff.max()), 3),
+        "changed_area_over_5cm_m2": round(float((diff > 0.05).sum()) * square * square, 1),
+    }
+    return out, stats
 
 
 def build_clearance_grid(surface_meshes, ground_y, half, res=0.5, dilate_cells=1):
@@ -675,6 +790,17 @@ def main(argv=None):
     keep = {}
     t0 = time.time()
     u = heightmap.grid_u(frame, elev, 0.0, 0.0, heightmap.SIZE, keep)
+    grade_stats = None
+    if args.roads == "hd" and hd_data is not None and not args.no_hd_grade:
+        t_grade = time.time()
+        u, grade_stats = grade_hd_corridor(u, hd_data, frame, half,
+                                           radius_m=float(args.hd_grade_radius),
+                                           blend_m=float(args.hd_grade_blend))
+        say("HD corridor grading: mask %.0f m2, disk R=%.0f m, blend %.0f m, max change %.2f m, "
+            "changed >5cm %.0f m2 (%.1fs)"
+            % (grade_stats.get("mask_area_m2", 0), grade_stats.get("disk_radius_m", 0),
+               grade_stats.get("blend_width_m", 0), grade_stats.get("max_change_m", 0),
+               grade_stats.get("changed_area_over_5cm_m2", 0), time.time() - t_grade))
     q = heightmap.block_q(float(u.max() - u.min()))
     hm_png = os.path.join(work_dir, "heightmap.png")
     q_used, z_base, max_height, qgrid = heightmap.write_png(hm_png, u, q)
@@ -912,6 +1038,7 @@ def main(argv=None):
             "marking_widths_cm": hd_data.get("marking_widths_cm"),
             "skipped": hd_data.get("skipped"),
             "draped_onto_terrain": True,
+            "terrain_grading": grade_stats,
             "subdivision_max_edge_m": float(args.hd_step),
             "base_lift_above_terrain_m": float(HD_BASE_LIFT),
             "adaptive_clearance_safety_m": 0.008,
@@ -923,7 +1050,9 @@ def main(argv=None):
         }
         layer_list = ["terrain"] + ["hd_" + s["key"] for s in hd_stats]
         notes = [
-            "Terrain relief is the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT).",
+            "Terrain relief is the BeamNG.Earth pipeline's graded ground (blockworker elev: DEM + grading.ROAD_LIFT), "
+            "then graded to the whole HD road corridor (disk-averaged cross-section over the HD surface mask with a "
+            "blended cut/fill shoulder) so both carriageways of a divided road share one smooth height.",
             "Road surface and markings are Yandex vmap3 HD geometry (hd_road_surface / hd_road_marking_l / "
             "hd_road_marking_a), projected with geodesy.EnuFrame and draped onto the terrain triangles with "
             "adaptive local clearance so the relief never pokes through the road surface.",
