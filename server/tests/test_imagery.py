@@ -1546,7 +1546,7 @@ class NetworkImageryTest(unittest.TestCase):
         self.assertGreater(rgb.std(), 5)
 
     def test_outside_us_falls_back_to_eox(self):
-        rgb, used = self.render(48.0, 70.0)             # Kazakhstan: no regional source either
+        rgb, used = self.render(48.0, 70.0, chain=("eox2016",))   # Kazakhstan: no regional source either (fork's default chain has yandex first)
         self.assertEqual(set(used), {"eox2016"})
         self.assertGreater(rgb.std(), 5)
 

@@ -4485,7 +4485,6 @@ def _spec_inputs_made(feats):
         src = a.get("src_dataset")
         ours = np.zeros(n, bool) if src is None else np.fromiter(
             (str(v) == "yandex" for v in src.tolist()), bool, n)
-        elig &= ~walk | ours
     has_w, wv = _rule_cols(width_table(feats), n)
     has_ow, owv = _rule_cols(rules.get("oneway"), n)
     has_k, kv = _rule_cols(rules.get("max_speed_kmh"), n)
@@ -4534,6 +4533,8 @@ def _spec_inputs_made(feats):
                          bool, n)
     sides = sc["sides"]
     elig = sc["elig"]               # (a cycleway is a street only with its pavements mapped on it: STYLE's "cycleway")
+    if walk.any():                  # Walkways build only from our map-data server (yandexosm.py: src_dataset "yandex")
+        elig &= ~walk | ours
     se = np.zeros(n, bool)
     if n:
         first = ll[co[ro[po[:-1]]]]
