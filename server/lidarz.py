@@ -90,9 +90,13 @@ def lkey_doc():
     import dem
     import roads
     import roadz
+    dem_ids = [dem.DECODED_VERSION, roadz.DEM_ZOOM, dem.SOURCE_ID, dem.source_cache_id()]
+    u = dem.udmurtia_ident()
+    if u:
+        dem_ids.append(f"u{u}")    # (the local Udmurtia DEM pack, when loaded)
     return {"lz": FORMAT, "roadz": roadz.VERSION, "native": [roadz.NATIVE, roadz.GAP_NATIVE],
             "params": {k: getattr(roadz, k) for k in PARAMS}, "gaps": bool(roads.LIDAR_GAPS_ON),
-            "dem": [dem.DECODED_VERSION, roadz.DEM_ZOOM, dem.SOURCE_ID, dem.source_cache_id()],
+            "dem": dem_ids,
             "cell": int(fast._ef.LZ_CELL_FORMAT)}
 
 

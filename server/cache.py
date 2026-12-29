@@ -92,8 +92,9 @@ KEPT = ("gravity", "airports")                              # counted only
 # prune removes old runs' (pagesdata.start_session). The start's metadata snapshots (mtarchive.write_snapshot: the
 # binding and the file list every worker of a run reads for the whole run, BNGE_MT_START_*; Codex r205i P1-1): one gone
 # mid-run would let a later worker read newer metadata than the start's choice. Their own prune removes the ones no
-# live run keeps (mtarchive.SNAPSHOT_KEEP_S, keep_snapshots)
-RUN_KEEP = ("pagesdata/session/", "dem/mtarchive/v2/start/")
+# live run keeps (mtarchive.SNAPSHOT_KEEP_S, keep_snapshots). The locally built Udmurtia DEM pack
+# is not a download either: evicting it would throw away a long offline build (tools/udmurtia_dem.py)
+RUN_KEEP = ("pagesdata/session/", "dem/mtarchive/v2/start/", "dem/udmurtia/")
 DEFAULT_CAP_GB = 20.0
 MAX_CAP_GB = 1e6            # 1 PB: anything above is a mistake (and would overflow)
 GB = 1e9                    # the page's GB (decimal, as disk sizes are sold)
@@ -803,8 +804,9 @@ def clear_all(root):
     """The fast "delete the whole download cache" (the launcher's --clear-cache; GitHub #1081: a player waited a very
     long time deleting the cache folder's hundreds of thousands of small files): every MANAGED and MIRRORED folder is
     renamed into <root>/_trash/<stamp>/ (instant: a rename each, on the same disk), and deleted later in the background
-    (sweep_trash: the server does it at its start, so nobody waits for it). gravity/, airports/, netstats/, the logs
-    and index.tsv (its cap) stay; the server's start-up walk drops the index's lines of the files gone. Not while a
+    (sweep_trash: the server does it at its start, so nobody waits for it). gravity/, airports/, netstats/, the logs,
+    the locally built dem/udmurtia pack and index.tsv (its cap) stay; the server's start-up walk drops the index's
+    lines of the files gone. Not while a
     server uses the cache (the caller checks). A cache of another layout (VERSION) or whose folders are links is left
     alone. -> the folders moved ([] when there was nothing, or the cache is not ours)."""
     root = os.path.abspath(root)
@@ -825,8 +827,25 @@ def clear_all(root):
     for t in tops:
         try:
             os.makedirs(dest, exist_ok=True)
-            os.rename(os.path.join(root, t), os.path.join(dest, t))
-            moved.append(t)
+            src = os.path.join(root, t)
+            pack = os.path.join(src, "udmurtia")
+            if t == "dem" and os.path.isdir(pack) and not os.path.islink(pack):
+                # keep the locally built Udmurtia DEM pack (not a download; long offline build)
+                os.makedirs(os.path.join(dest, "dem"), exist_ok=True)
+                any_moved = False
+                for name in os.listdir(src):
+                    if name == "udmurtia":
+                        continue
+                    try:
+                        os.rename(os.path.join(src, name), os.path.join(dest, "dem", name))
+                        any_moved = True
+                    except OSError as e:
+                        log.warning("cache: dem/%s not moved aside: %s", name, e)
+                if any_moved:
+                    moved.append(t)
+            else:
+                os.rename(src, os.path.join(dest, t))
+                moved.append(t)
         except OSError as e:            # (a file held open on Windows: that folder stays, cleared file by file later)
             log.warning("cache: %s not moved aside: %s", t, e)
     return moved

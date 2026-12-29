@@ -76,6 +76,9 @@ ELEVATION = {
              "(Natural Resources Canada, HRDEM - CanElevation Series)",
     "hkdtm": "2020 LiDAR terrain model of the Civil Engineering and Development Department, (c) Government of the Hong "
              "Kong SAR, from DATA.GOV.HK and the CSDI Portal, data changed",
+    "udmurtia": "Udmurtia fitted DEM: FABDEM v1.2 (University of Bristol), GEDTM30 v1.2 (OpenGeoHub), "
+                "NASADEM (NASA JPL); weighted fusion after Karavaev N.V. (2026), Vestnik UdGU, "
+                "DOI 10.35634/2412-9518-2026-36-1-55-69",
     polardem.SOURCE: "Produced using Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and (c) Airbus Defence and Space GmbH "
                      "2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved",
 }
@@ -104,6 +107,7 @@ SHORT = {
     f"dem:{polardem.SOURCE}": "Copernicus DEM (DLR, Airbus)",
     "dem:hrdem": "NRCan HRDEM (OGL-Canada)", "dem:lidarbc": "LidarBC (OGL-BC)",
     "dem:hkdtm": "HK Gov CEDD LiDAR (DATA.GOV.HK, CSDI)",
+    "dem:udmurtia": "Udmurtia DEM fusion (UDGU)",
     WEATHER_ID: "Open-Meteo",
     IMS_ID: "NOAA IMS",
 }
@@ -254,6 +258,9 @@ def tile_sources(frame, bbox, dem, zoom, used):
                 ids.add("dem:lidarbc")
             if k in getattr(dem, "hkdtm_served", ()):
                 ids.add("dem:hkdtm")
+            us = getattr(dem, "udmurtia_served", ())
+            if k in us or (k[0] > 12 and (12, k[1] >> (k[0] - 12), k[2] >> (k[0] - 12)) in us):
+                ids.add("dem:udmurtia")     # (the pack is z12; finer tiles derive from that ancestor)
     if callable(getattr(dem, "polar", None)) and polar_covered(frame, bbox, dem.polar()):
         ids.add(f"dem:{polardem.SOURCE}")
     return frozenset(ids)

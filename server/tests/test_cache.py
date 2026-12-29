@@ -244,6 +244,34 @@ class ProtectionTest(Base):
         self.assertFalse(exists(self.root, "imagery/usgs/16/1/2.jpg"))
         self.assertTrue(exists(self.root, "gravity/egm2008_rowmajor.npy"))
 
+    def test_local_udmurtia_pack_is_never_evicted_or_cleared(self):
+        """The locally built Udmurtia DEM pack (dem/udmurtia/) is not a download: LRU eviction, Clear cache
+        and the fast clear_all keep it while the rest of the cache goes."""
+        old = T0 - 30 * DAY
+        put(self.root, "dem/udmurtia/manifest.json", 100, old)
+        put(self.root, "dem/udmurtia/z12/2660/1265.f32z", 3 * MB, old)
+        put(self.root, "dem/mapterhorn/0.0.13/12/1/1.webp", 2 * MB, old)
+        put(self.root, "imagery/usgs/16/1/1.jpg", 2 * MB, old)
+        c = self.make(cap_gb=0.001)
+        self.clock.t += 7200
+        c.evict(target=0)
+        self.assertTrue(exists(self.root, "dem/udmurtia/manifest.json"))
+        self.assertTrue(exists(self.root, "dem/udmurtia/z12/2660/1265.f32z"))
+        self.assertFalse(exists(self.root, "dem/mapterhorn/0.0.13/12/1/1.webp"))
+        self.assertFalse(exists(self.root, "imagery/usgs/16/1/1.jpg"))
+        put(self.root, "imagery/usgs/16/1/2.jpg", 2 * MB, old)
+        c.scan()
+        n, _ = c.clear()
+        self.assertGreater(n, 0)
+        self.assertTrue(exists(self.root, "dem/udmurtia/manifest.json"), "Clear cache keeps the pack")
+        self.assertTrue(exists(self.root, "dem/udmurtia/z12/2660/1265.f32z"))
+        self.assertFalse(exists(self.root, "imagery/usgs/16/1/2.jpg"))
+        moved = cachemod.clear_all(self.root)
+        self.assertEqual(moved, ["dem", "imagery"])
+        self.assertTrue(exists(self.root, "dem/udmurtia/manifest.json"), "fast clear_all keeps the pack")
+        self.assertTrue(exists(self.root, "dem/udmurtia/z12/2660/1265.f32z"))
+        self.assertFalse(exists(self.root, "dem/mapterhorn"), "the rest of dem/ moved aside")
+
     def test_a_use_during_eviction_wins(self):
         """The protection is checked again under the lock for every file: a producer's used() after the
         pass sorted its candidates keeps the file."""

@@ -543,7 +543,8 @@ Before sending code, read [CONTRIBUTING.md](https://github.com/TecnaGamer/BeamNG
   changes so nothing pops.
 - The project's CDN, data builds and backend services, and how to run your own: [docs/HOSTING.md](docs/HOSTING.md).
 - Design and measurements: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
-  [docs/V1_4_SPEC.md](docs/V1_4_SPEC.md), research notes in [docs/research/](docs/research/).
+  [docs/V1_4_SPEC.md](docs/V1_4_SPEC.md), [docs/UDMURTIA_DEM.md](docs/UDMURTIA_DEM.md),
+  research notes in [docs/research/](docs/research/).
 
 ## Install and play
 **You need:** BeamNG.drive (tested with 0.40.x) on Steam, free disk space for the map download cache (it grows
@@ -802,7 +803,12 @@ The repository contains only code; all map data is downloaded at runtime and cac
 - Elevation: Mapterhorn (https://mapterhorn.com/attribution; zooms 0-12 served from BeamNG.Earth's own tile host,
   repacked from Mapterhorn's archive as Mapterhorn allows), AWS Terrain Tiles / Mapzen; the polar caps from
   85 deg on: Copernicus DEM GLO-30 (produced using Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and (c) Airbus
-  Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA).
+  Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA). In the Udmurt
+  Republic an optional local pack (`<cache>/dem/udmurtia`, built by `tools/udmurtia_dem.py`, see
+  [docs/UDMURTIA_DEM.md](docs/UDMURTIA_DEM.md)) replaces the z12 heights: weighted fusion of FABDEM v1.2,
+  GEDTM30 v1.2 and NASADEM after Karavaev N.V. (2026), Vestnik UdGU 36(1), 55-69,
+  DOI 10.35634/2412-9518-2026-36-1-55-69; FABDEM is CC BY-NC-SA 4.0, GEDTM30 CC BY 4.0, NASADEM NASA open data;
+  MERIT DEM / EEKO can be added as local inputs.
 - Canada: HRDEM (contains information licensed under the Open Government Licence - Canada, Natural Resources
   Canada); British Columbia: LidarBC terrain, surface models (tree heights) and orthophotos (contains
   information licensed under the Open Government Licence - British Columbia).

@@ -153,7 +153,11 @@ def dem_identity():
     and kept). The identity includes the decoding, road heights and pinned elevation inputs."""
     import dem
     import roadz
-    return [int(dem.ELEVATION_ID), int(dem.DECODED_VERSION), int(roadz.VERSION), dem.SOURCE_ID, dem.source_cache_id()]
+    out = [int(dem.ELEVATION_ID), int(dem.DECODED_VERSION), int(roadz.VERSION), dem.SOURCE_ID, dem.source_cache_id()]
+    u = dem.udmurtia_ident()
+    if u:
+        out.append(f"u{u}")        # (the local Udmurtia DEM pack: plans made on it stay apart)
+    return out
 LANE_CONTEXT_CELLS = 16       # neighbour cells' raw road layers kept for slip-road mouths (lanesections.split's context)
 # (LidarBC's measured canopy heights, maprasters.bc_canopy, are opt-in: BNE_BC_CANOPY=1 fills cells built after it;
 # no canopy version bump, which would fetch every player's canopy cells again)

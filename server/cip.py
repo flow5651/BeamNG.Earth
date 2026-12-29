@@ -109,12 +109,16 @@ def code_inputs(release):
     # reader joins its own run's tag build at the decode as a player off CIP does (mapdata._osm_join), a tag build
     # without the column reading NULL on both paths; the "q" section reads none of them (quality.KEEP) and is used only
     # with the build's own tag build. So the published build stays the server's own output: tests/test_cip_pin.py)
+    dem_ids = [dem.ELEVATION_ID, dem.SOURCE_ID, dem.source_cache_id()]
+    u = dem.udmurtia_ident()
+    if u:
+        dem_ids.append(f"u{u}")    # (only when a local Udmurtia DEM pack is loaded; the published build has none)
     return {"cip": [FORMAT, CONTENT], "pipeline": mapdata.VERSION, "layer_versions": dict(mapdata.LAYER_VERSIONS),
             "overture": release, "mapsrc": pmtiles.source_key() if mapdata.MAP_SOURCE == "pmtiles" else "parquet",
             "pmtiles": pmtiles.FORMAT, "worldcover": maprasters.WORLDCOVER_RELEASE, "canopy": maprasters.CHM_RELEASE,
             "osm_columns": [c for c in osmtags.COLUMNS if c not in osmtags.OPTIONAL_TEXT], "osm_poi": mapdata.OSM_POI_VERSION,
             "lidar": lidarz.lkey_doc(), "lidar_gaps": bool(roads.LIDAR_GAPS_ON),
-            "dem": [dem.ELEVATION_ID, dem.SOURCE_ID, dem.source_cache_id()]}
+            "dem": dem_ids}
 
 
 def build_id(inputs):

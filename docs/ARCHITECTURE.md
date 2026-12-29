@@ -156,6 +156,16 @@ Physics geometry always comes from open data:
   regional archives populate `dem/mapterhorn/<release>/`. The decoded mirror
   also includes the release. On demand the live tile endpoint can supply
   temporary heights in memory. Builds that use them are retried.
+  **Udmurtia regional pack:** `server/udmurtia.py` reads a local pack
+  `<cache>/dem/udmurtia` (built by `tools/udmurtia_dem.py`, format
+  `bne.udmurtia-dem/1`) and `Dem` overlays its z12 tiles on Mapterhorn
+  (a complete tile replaces Mapterhorn without fetching it; a partial one
+  blends through the finite `ok` mask). The heights are a weighted fusion of
+  FABDEM v1.2, GEDTM30 v1.2 and NASADEM (optional MERIT DEM / EEKO) after
+  Karavaev N.V. (2026), Vestnik UdGU 36(1), 55-69; finer tiles derive from
+  the z12 ancestor. Off with `BNE_UDMURTIA=0` or `BNE_UDMURTIA_DEM=off`;
+  credits id `dem:udmurtia`; details and commands in
+  [UDMURTIA_DEM.md](UDMURTIA_DEM.md).
 - **Imagery:** Sentinel-2 far away (the project's packs of ESA WorldCover's 2021
   composite, CC BY 4.0; EOX Sentinel-2 cloudless 2016, CC BY, at sea and as the
   fallback; EOX's 2018+ mosaics are CC BY-NC-SA and not used), NAIP or

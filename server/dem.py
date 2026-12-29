@@ -67,6 +67,7 @@ import netfetch
 import polardem
 import revisit
 import staging
+import udmurtia as udmurtiamod
 import xproc
 
 log = logging.getLogger("earthd.dem")
@@ -123,7 +124,8 @@ DECODED_VERSION = 5          # class12 decides which z12 tiles get dsmground
 # Generation 3 isolates releases and discards mirrors made with unversioned raw inputs.
 MIRROR_GEN = 3
 # Base identity of the elevation pipeline in plan and CIP keys. Raise for source or algorithm changes.
-ELEVATION_ID = 2
+# 3: the optional Udmurtia weighted DEM pack (udmurtia.py) overrides the z12 heights there.
+ELEVATION_ID = 3
 CLASS12_RELEASE = "0.0.13"     # release represented by the bundled map
 ENDPOINT_RELEASE = None     # tiles.mapterhorn.com publishes no verifiable release
 STANDIN_BYTES = 64 * 1024 * 1024
@@ -647,15 +649,23 @@ def source_cache_id():
     return _source_cache_id(cdn_release or MT_RELEASE, cdn_release is not None)
 
 
+def udmurtia_ident():
+    """The active Udmurtia DEM pack's ident (udmurtia.active_ident()), or None."""
+    return udmurtiamod.active_ident()
+
+
 def provenance_id():
     """The heights' provenance, for what is derived from them and kept outside the revisit keys (roadz's lidar datum
-    fits, seacarve's lake levels): the elevation's id, its decoded version, the pinned source; in an endpoint session
-    "-ep" and that start's token (revisit.endpoint_token: session-local, tq187 review #4)."""
+    fits, seacarve's lake levels): the elevation's id, its decoded version, the pinned source; the Udmurtia pack's
+    ident when one is loaded; in an endpoint session "-ep" and that start's token (revisit.endpoint_token:
+    session-local, tq187 review #4)."""
     ep = ""
     if revisit.endpoint_session():
         tok = revisit.endpoint_token()
         ep = "-ep" + (f"-{tok}" if tok else "")
-    return f"dem{ELEVATION_ID}-{DECODED_VERSION}-{source_cache_id()}{ep}"
+    u = udmurtia_ident()
+    us = f"-u{u}" if u else ""
+    return f"dem{ELEVATION_ID}-{DECODED_VERSION}-{source_cache_id()}{us}{ep}"
 
 
 def mt_cdn_base(release):
@@ -794,6 +804,10 @@ class Dem:
         self.lidarbc_sparse = (lidarbcmod.LidarBC(os.path.join(cache_dir, "lidarbc-sparse"), self.fetcher,
                                                   block=BIAS_BLOCK) if LIDARBC else None)
         self.hrdem_served = set()       # tile keys with HRDEM heights in them (the data credits)
+        # Udmurtia's fused regional DEM (udmurtia.py): a local z12 pack built by tools/udmurtia_dem.py;
+        # None when the pack is absent or BNE_UDMURTIA=0 / BNE_UDMURTIA_DEM=off.
+        self.udmurtia = udmurtiamod.open_dem(cache_dir)
+        self.udmurtia_served = set()    # z12 tile keys whose heights came from the Udmurtia pack
         # (the LiDAR sheets the road heights read too: <cache>/hklidar)
         self.hkdtm = (hkdtmmod.HkDtm(hklidar.at(os.path.dirname(cache_dir), self.fetcher)) if hkdtmmod.ON
                       else None)
@@ -1772,6 +1786,9 @@ class Dem:
         # its bias, BNE_HRDEM_NEAR's whole HRDEM. Their tiles apart: off, the mirror's tiles as before)
         hk += ("b" if getattr(self, "lidarbc", None) is not None else "") + \
             ("n" if getattr(self, "hrdem_near", HRDEM_NEAR) else "")
+        u = getattr(self, "udmurtia", None)
+        if u is not None and self._udmurtia_key((z, x, y)) is not None:
+            hk += f"u{u.ident}"     # (Udmurtia's fused DEM pack, also its finer derived tiles)
         # (sSLOPE_K: the ground filter's slope term, BNGE_DEM_GROUND_SLOPE_K -- a decoded ground tile depends on it)
         return os.path.join(self.cache_dir, "decoded", f"v{DECODED_VERSION}m{MIRROR_GEN}",
                             _source_cache_id(self.release, self.cdn_release is not None),
@@ -1885,7 +1902,12 @@ class Dem:
         # (a tokened endpoint session reads no mirror: a mirrored tile was made from answers the ledger never saw, tq334)
         got = None if revisit.endpoint_token() else self._mirror_get(key)
         if got is not None:
-            self.served.setdefault(key, MAPTERHORN["name"])
+            uk = self._udmurtia_key(key)
+            if uk is not None:
+                with self._lock:
+                    self.udmurtia_served.add(uk)
+            else:
+                self.served.setdefault(key, MAPTERHORN["name"])
             return got
         # (an endpoint session writes no mirror: the mirror is keyed by the pinned release alone, and a tile made from
         # an ancestor read off the endpoint carries no mark that would keep it out, revisit.endpoint_session)
@@ -1897,7 +1919,12 @@ class Dem:
                 got = self._mirror_get(key)
                 if got is not None:
                     self._count("dem:mirror_waited")
-                    self.served.setdefault(key, MAPTERHORN["name"])
+                    uk = self._udmurtia_key(key)
+                    if uk is not None:
+                        with self._lock:
+                            self.udmurtia_served.add(uk)
+                    else:
+                        self.served.setdefault(key, MAPTERHORN["name"])
                     return got
             claim = False
         prev = getattr(self._local, "partial", False)
@@ -1906,7 +1933,8 @@ class Dem:
         try:
             a = self._make_tile(key)
             partial = self._local.partial
-            if claim and not partial and a is not None and self.served.get(key) == MAPTERHORN["name"]:
+            packed = self._udmurtia_key(key) in getattr(self, "udmurtia_served", ())
+            if claim and not partial and a is not None and (self.served.get(key) == MAPTERHORN["name"] or packed):
                 got = self._mirror_put(key, a)
                 if got is not None:
                     return got
@@ -1943,8 +1971,56 @@ class Dem:
                 return False
         return None
 
+    def _udmurtia_key(self, key):
+        """The z12 key of the Udmurtia pack tile behind key (itself at z12, or its z12 ancestor for a
+        finer tile), or None when the pack does not cover key."""
+        u = getattr(self, "udmurtia", None)
+        if u is None:
+            return None
+        z, x, y = key
+        if z < GLOBAL_ZOOM:
+            return None
+        if z == GLOBAL_ZOOM:
+            return key if u.covers(z, x, y) else None
+        d = z - GLOBAL_ZOOM
+        k = (GLOBAL_ZOOM, x >> d, y >> d)
+        return k if u.covers(*k) else None
+
     def _make_tile(self, key):
+        u = getattr(self, "udmurtia", None)
+        uk = self._udmurtia_key(key)
+        if uk is not None:
+            if uk != key:               # (finer tile: bilinear from the pack's z12 ancestor, no Mapterhorn)
+                return self._from_ground12(*key)
+            got = u.tile(*key)
+            if got is not None:
+                h, ok = got
+                if ok.all():            # (the regional pack replaces Mapterhorn's heights whole)
+                    self._count("udmurtia:tile")
+                    with self._lock:
+                        self.udmurtia_served.add(key)
+                    return np.ascontiguousarray(h, np.float32)
+                base = self._hongkong(key, self._canada(key, self._make_tile0(key)))
+                return self._udmurtia(key, base)
         return self._hongkong(key, self._canada(key, self._make_tile0(key)))
+
+    def _udmurtia(self, key, a):
+        """Tile key's heights a with the Udmurtia weighted DEM pack (udmurtia.py) put in at z12 where ok."""
+        u = getattr(self, "udmurtia", None)
+        if a is None or u is None or not u.covers(*key):
+            return a
+        got = u.tile(*key)
+        if got is None:
+            return a
+        h, ok = got
+        # (dem_blend weights h everywhere near valid cells: keep NaNs out of the arithmetic)
+        h = np.where(ok & np.isfinite(h), h, a).astype(np.float32)
+        out = self._blend(key, a, h, ok)
+        if out is not a:
+            self._count("udmurtia:tile")
+            with self._lock:
+                self.udmurtia_served.add(key)
+        return out
 
     def _make_tile0(self, key):
         fast.require(678, "DEM source selection")
