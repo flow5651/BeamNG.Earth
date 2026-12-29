@@ -56,11 +56,14 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "yandex-6"        # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "yandex-8"        # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
-                            #    left half the houses missing in the viewer))
+                            #    left half the houses missing in the viewer);
+                            # 8: the server's .osm export is the full stream (no LOD): at cell zoom 14 its
+                            #    merged tile had dropped every building (and other detail), so cells fell
+                            #    back to Overture))
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
