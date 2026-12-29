@@ -21,8 +21,9 @@ const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching t
 
 // Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
 const LIFT = {
-  hd_roads: 0.18,
-  roads: 0.18,               // fallback when a cell has no hd_roads mesh
+  hd_roads: 0.16,
+  markings: 1.00,            // painted lines stay above the draped ground/HD surface
+  roads: 0.16,               // fallback when a cell has no hd_roads mesh
   ground: 0.07,
   signs: 0.04,
   fences: 0.06,
@@ -31,10 +32,26 @@ const LIFT = {
   props: 0.06,
 }
 
-// scene.cell layer -> overlay group. Raw `roads`/`markings`/`buildings` are not drawn: HD roads
-// carry their own markings and widths, and earthd draws the base buildings itself.
+// Flat 2GIS-style vector surfaces (asphalt, paving, parks, parking, water, roads, markings)
+// are drawn unlit with their palette colours exactly as given, like the 2GIS map, instead of
+// being washed out by the scene sun/hemisphere lights. Buildings, signs and GLB props keep
+// their lit materials.
+const SURFACE_MATERIAL_RE = /^mat_(?:ground|park|parking|asphalt|paving|playground|embankment|water|marking|road|road_hd)$/
+
+function isSurfaceMaterial(id) {
+  return SURFACE_MATERIAL_RE.test(String(id || ''))
+}
+
+function srgbToLinear(v) {
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+// scene.cell layer -> overlay group. Raw `roads`/`buildings` are not drawn: HD roads carry
+// their own widths, and earthd draws the base buildings itself. `markings` are the painted
+// lines of the 2GIS immersive layer (parking bays, lane lines) and belong to the roads group.
 const LAYER_GROUP = {
   hd_roads: 'roads',
+  markings: 'roads',
   ground: 'ground',
   signs: 'signs',
   fences: 'props',
@@ -272,24 +289,32 @@ export class Research {
     const opacity = def.opacity ?? 1
     const alphaTest = def.alphaTest ?? 0
     const transparent = def.transparent ?? (opacity < 1 || alphaTest > 0 || !!def.alphaMap)
-    const mat = new THREE.MeshStandardMaterial({
+    const side = def.doubleSided ? THREE.DoubleSide : THREE.FrontSide
+    const unlit = isSurfaceMaterial(def.id)
+    const common = {
       vertexColors: true,
-      roughness: def.roughness ?? 0.9,
-      metalness: def.metallic ?? 0,
-      side: def.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+      side,
       transparent,
       opacity,
       alphaTest,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
-    })
+    }
+    const mat = unlit
+      ? new THREE.MeshBasicMaterial(common)
+      : new THREE.MeshStandardMaterial({
+        ...common,
+        roughness: def.roughness ?? 0.9,
+        metalness: def.metallic ?? 0,
+      })
+    if (unlit) mat.toneMapped = false
     if (typeof def.baseColorMap === 'string' && def.baseColorMap) {
       mat.map = this.textureOf(def.baseColorMap)
       mat.color.setRGB(1, 1, 1)
     }
     if (Array.isArray(def.baseColorFactor)) mat.color.fromArray(def.baseColorFactor)
-    if (Array.isArray(def.emissiveFactor)) mat.emissive.fromArray(def.emissiveFactor)
+    if (Array.isArray(def.emissiveFactor) && mat.emissive) mat.emissive.fromArray(def.emissiveFactor)
     mat.name = def.id || ''
     return mat
   }
@@ -373,7 +398,24 @@ export class Research {
         }
         if (prim.attributes?.color) {
           const r = prim.attributes.color
-          geom.setAttribute('color', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 4, !!r.normalized))
+          const srcColor = accessor(buffer, r)
+          if (isSurfaceMaterial(def.id)) {
+            // scene cells store palette colours as sRGB (uint8); vertex colours in three.js are
+            // linear, so decode them to make the unlit surface show the palette colour itself.
+            const itemSize = r.itemSize ?? 4
+            const rawScale = r.componentType === 'uint8' ? 1 / 255 : 1
+            const lin = new Float32Array(srcColor.length)
+            for (let i = 0; i < srcColor.length; i++) {
+              if (itemSize === 4 && i % 4 === 3) {
+                lin[i] = srcColor[i] * rawScale
+              } else {
+                lin[i] = srgbToLinear(srcColor[i] * rawScale)
+              }
+            }
+            geom.setAttribute('color', new THREE.BufferAttribute(lin, itemSize, false))
+          } else {
+            geom.setAttribute('color', new THREE.BufferAttribute(srcColor, r.itemSize ?? 4, !!r.normalized))
+          }
         }
         if (prim.attributes?.uv) {
           const r = prim.attributes.uv

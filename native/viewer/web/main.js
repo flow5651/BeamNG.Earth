@@ -305,7 +305,7 @@ world.on((ev, d) => {
 // --- layers ---
 // The panel's layer and rendering switches are remembered in this browser, so a reload keeps
 // them: { "<group>:<label>": boolean }. (Light and time has its own keys in daylight_ui.js.)
-const LAYERS_KEY = 'bnge-viewer-layers'
+const LAYERS_KEY = 'bnge-viewer-layers-v2'
 let savedLayers = {}
 try {
   const v = JSON.parse(localStorage.getItem(LAYERS_KEY) || '{}')
@@ -321,9 +321,9 @@ function layerOn(key, fallback) {
 // [group, label, detail, the object, on]
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
-  ['layersWorld', 'Ground surfaces', 'Grass, pavers and asphalt on the drawn block (2GIS areas)', () => world.layers.nearGround, true],
+  ['layersWorld', 'Ground surfaces (earthd)', 'earthd 2GIS ground drop-in; off: the 2GIS scene ground is drawn instead', () => world.layers.nearGround, false],
   ['layersWorld', 'Physics block', 'The heightmap the tyres drive on', () => world.layers.block, false],
-  ['layersWorld', 'Roads and sidewalks', '', () => world.layers.roads, true],
+  ['layersWorld', 'Roads and sidewalks (earthd)', 'earthd road tiles; off: the 2GIS HD roads from the scene backend are drawn instead', () => world.layers.roads, false],
   ['layersWorld', 'Buildings, decks and wires', '', () => world.layers.content, true],
   ['layersWorld', 'Far buildings and skyline', '', () => world.layers.farbld, true],
   ['layersWorld', 'Street furniture', 'Lights, poles, hydrants, benches, signals', () => world.layers.props, true],
@@ -331,11 +331,11 @@ const LAYERS = [
   ['layersWorld', 'Highway signs', 'Exits, mileposts, merges, speed limits', () => world.layers.signs, true],
   ['layersOsm', 'OSM roads', 'Click one to see its tags', () => osm.ways, true],
   ['layersOsm', 'Connectors', 'Overture road nodes', () => osm.nodes, true],
-  ['layersResearch', 'Our HD roads overlay', 'Diagnostic: Python scene backend roads (earthd draws the base and HD roads itself)', () => research.roads, false],
-  ['layersResearch', 'Our ground and parking', 'Parking lots, parks and ground from the scene cells', () => research.ground, true],
+  ['layersResearch', 'Roads and sidewalks (2GIS HD)', '2GIS roads, paths, markings, parking bays and crossings from the scene backend', () => research.roads, true],
+  ['layersResearch', 'Ground surfaces and parking (2GIS)', '2GIS lawns, pavers, asphalt, parking lots and playgrounds from the scene backend', () => research.ground, true],
   ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
-  ['layersResearch', 'Our trees and props', 'Trees by our tree areas and street props (Python scene backend)', () => research.props, true],
+  ['layersResearch', 'Our trees and props', 'Trees by our tree areas and street props (Python scene backend)', () => research.props, false],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],
 ]
 // a switch row: the box, its label and an optional line of detail (also daylight_ui.js)

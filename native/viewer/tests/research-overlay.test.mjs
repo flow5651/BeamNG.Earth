@@ -68,6 +68,19 @@ export class MeshStandardMaterial {
     this.map = null
     this.name = ''
     this.disposed = false
+    this.isStandard = true
+  }
+  dispose() { this.disposed = true }
+}
+export class MeshBasicMaterial {
+  constructor(opts = {}) {
+    Object.assign(this, opts)
+    this.color = new Color()
+    this.map = null
+    this.name = ''
+    this.toneMapped = true
+    this.disposed = false
+    this.isBasic = true
   }
   dispose() { this.disposed = true }
 }
@@ -201,7 +214,7 @@ test('buildCell: вершины сцены драпируются на рель�
     const wy = oy + ly
     assert.ok(Math.abs(got[3 * i] - wx) < 1e-4)
     assert.ok(Math.abs(got[3 * i + 1] - wy) < 1e-4)
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.18)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.16)) < 1e-4)
   }
   const mat = mesh.material
   assert.equal(mat.alphaTest, 0.4)
@@ -249,6 +262,38 @@ test('buildCell: без hd_roads рисуется плоский слой roads,
   assert.match(r2.roads.children[0].name, /research hd_roads hd/)
 })
 
+test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette material', async () => {
+  const world = makeWorld()
+  const research = new Research(world, makeRoot())
+  const origin = [LON0, LAT0]
+  const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
+  const cell = {
+    key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
+    manifest: {
+      contract: 'scene.cell/1.0',
+      origin,
+      materials: [{ id: 'mat_marking' }, { id: 'mat_asphalt' }, { id: 'mat_sign_frame' }],
+      meshes: [
+        { id: 'm-mark', layer: 'markings', material: 'mat_marking', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'm-ground', layer: 'ground', material: 'mat_asphalt', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'm-sign', layer: 'signs', material: 'mat_sign_frame', primitives: [{ attributes: { position: posRef(3) } }] },
+      ],
+    },
+    buffer: buf,
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  assert.equal(research.roads.children.length, 1)
+  const marking = research.roads.children[0]
+  assert.match(marking.name, /research markings m-mark/)
+  assert.equal(marking.material.isBasic, true)
+  assert.equal(marking.material.toneMapped, false)
+  const ground = research.ground.children[0]
+  assert.equal(ground.material.isBasic, true)
+  assert.equal(ground.material.toneMapped, false)
+  const sign = research.signs.children[0]
+  assert.equal(sign.material.isStandard, true)
+})
+
 test('redrape: new terrain heights move built meshes and instances without refetching', async () => {
   const world = makeWorld()
   let base = 10
@@ -290,7 +335,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   for (let i = 0; i < 3; i++) {
     const wx = ox + positions[3 * i]
     const wy = oy + positions[3 * i + 1]
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.18)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.16)) < 1e-4)
   }
   assert.ok(Math.abs(holder.position.z - (world.heightAt(5, 6) + 0.06)) < 1e-4)
   assert.equal(mesh.geometry.attributes.position.needsUpdate, true)
