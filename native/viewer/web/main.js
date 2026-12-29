@@ -318,6 +318,7 @@ const LAYERS = [
   ['layersOsm', 'Connectors', 'Overture road nodes', () => osm.nodes, true],
   ['layersResearch', 'Our HD roads', 'Python scene backend: 2GIS + Yandex HD, intersections, measured widths, parking', () => research.roads, true],
   ['layersResearch', 'Our ground and parking', 'Parking lots, parks and ground from the scene cells', () => research.ground, true],
+  ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
   ['layersResearch', 'Our trees and props', 'Trees by our tree areas and street props (Python scene backend)', () => research.props, true],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],

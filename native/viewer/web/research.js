@@ -82,11 +82,12 @@ export class Research {
     this.group.name = 'research'
     this.roads = new THREE.Group()
     this.ground = new THREE.Group()
+    this.water = new THREE.Group()
     this.signs = new THREE.Group()
     this.props = new THREE.Group()
     this.buildings = new THREE.Group()
     const groups = [
-      ['roads', this.roads], ['ground', this.ground], ['signs', this.signs],
+      ['roads', this.roads], ['ground', this.ground], ['water', this.water], ['signs', this.signs],
       ['props', this.props], ['buildings', this.buildings],
     ]
     for (const [name, g] of groups) {
@@ -297,12 +298,16 @@ export class Research {
 
     const roadFallback = roadFallbackLayer(manifest)
     for (const meshDef of manifest.meshes || []) {
-      const groupName = meshDef.layer === 'roads'
+      const def = definitions.get(meshDef.material) || { id: meshDef.material }
+      let groupName = meshDef.layer === 'roads'
         ? (roadFallback === 'roads' ? 'roads' : undefined)
         : LAYER_GROUP[meshDef.layer]
+      // Water is its own switch: it stays on when the ground and parking overlay is hidden,
+      // and the ground layer's pastel fills never draw over the rivers (mat_water is the
+      // provider-neutral surface material of the scene backend).
+      if (groupName === 'ground' && def.id === 'mat_water') groupName = 'water'
       if (!groupName) continue
       const target = this[groupName]
-      const def = definitions.get(meshDef.material) || { id: meshDef.material }
       let mat = materialsByDef.get(def.id)
       if (!mat) {
         mat = this.materialOf(def)
