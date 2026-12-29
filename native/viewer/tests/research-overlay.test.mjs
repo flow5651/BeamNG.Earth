@@ -22,6 +22,7 @@ export class Group {
     this.position = new Vector3()
     this.rotation = new Vector3()
     this.scale = new Vector3(1, 1, 1)
+    this.userData = {}
   }
   add(o) { this.children.push(o); o.parent = this; return this }
   removeFromParent() {
@@ -36,13 +37,20 @@ export class BufferAttribute {
     this.array = array
     this.itemSize = itemSize
     this.normalized = normalized
+    this.needsUpdate = false
   }
+  get count() { return this.array.length / this.itemSize }
+  getX(i) { return this.array[i * this.itemSize] }
+  getY(i) { return this.array[i * this.itemSize + 1] }
+  setZ(i, v) { this.array[i * this.itemSize + 2] = v }
 }
 export class BufferGeometry {
   constructor() { this.attributes = {}; this.index = null; this.disposed = false }
   setAttribute(name, attr) { this.attributes[name] = attr; return this }
+  getAttribute(name) { return this.attributes[name] }
   setIndex(index) { this.index = index; return this }
   computeVertexNormals() { this.normalsComputed = true }
+  computeBoundingSphere() { this.boundingSphere = true }
   dispose() { this.disposed = true }
 }
 export class Mesh extends Group {
@@ -105,6 +113,7 @@ registerHooks({
 })
 
 const { Research } = await import('../web/research.js')
+const { cellOf, cellKey } = await import('../web/research-scene.js')
 
 const LAT0 = 56.477
 const LON0 = 53.817
@@ -238,4 +247,106 @@ test('buildCell: без hd_roads рисуется плоский слой roads,
   assert.equal(r2.buildCell(world.anchor, cell2), true)
   assert.equal(r2.roads.children.length, 1)
   assert.match(r2.roads.children[0].name, /research hd_roads hd/)
+})
+
+test('redrape: new terrain heights move built meshes and instances without refetching', async () => {
+  const world = makeWorld()
+  let base = 10
+  world.heightAt = (x, y) => base + x * 0.01 - y * 0.02
+  const research = new Research(world, makeRoot())
+  const origin = [LON0 + 0.0001, LAT0 + 0.0001]
+  const positions = [1, 2, 3, -4, 5, 6, 7, -8, 9]
+  const manifest = {
+    contract: 'scene.cell/1.0',
+    origin,
+    materials: [{ id: 'mat-hd', roughness: 0.7 }],
+    meshes: [{
+      id: 'm0', layer: 'hd_roads', material: 'mat-hd',
+      primitives: [{ attributes: { position: posRef(3) } }],
+    }],
+  }
+  const cell = {
+    key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
+    manifest, buffer: makeBuffer(positions),
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  research.cells.set(cell.key, cell)
+  const mesh = research.roads.children[0]
+  const holder = {
+    position: { x: 5, y: 6, z: 0 },
+    userData: { researchDrape: { x: 5, y: 6, zOff: 0.06 } },
+  }
+  cell.holders.push(holder)
+
+  base = 25
+  research.redrape()
+
+  assert.equal(research.roads.children[0], mesh)
+  assert.equal(cell.active, true)
+  assert.equal(cell.status, 'ready')
+  assert.ok(cell.buffer)
+  const got = mesh.geometry.attributes.position.array
+  const [ox, oy] = world.anchor.geodeticToWorld(origin[1], origin[0], 0)
+  for (let i = 0; i < 3; i++) {
+    const wx = ox + positions[3 * i]
+    const wy = oy + positions[3 * i + 1]
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.18)) < 1e-4)
+  }
+  assert.ok(Math.abs(holder.position.z - (world.heightAt(5, 6) + 0.06)) < 1e-4)
+  assert.equal(mesh.geometry.attributes.position.needsUpdate, true)
+  assert.equal(mesh.geometry.boundingSphere, true)
+})
+
+test('dirty update: new terrain heights keep cells, buffers and meshes and only re-drape', async () => {
+  const world = makeWorld()
+  let base = 10
+  world.heightAt = (x, y) => base + x * 0.01 - y * 0.02
+  world.block = { heights: null }
+  world.farDone = { type: 'far_done' }
+  world.lat = LAT0
+  world.lon = LON0
+  const research = new Research(world, makeRoot())
+  research.builtCatalog = []
+  const c = cellOf(LAT0, LON0, 16)
+  const centerKey = cellKey(c.z, c.x, c.y)
+  const origin = [LON0 + 0.0001, LAT0 + 0.0001]
+  const positions = [0, 0, 0, 2, 0, 0, 0, 2, 0]
+  const manifest = {
+    contract: 'scene.cell/1.0',
+    origin,
+    materials: [{ id: 'mat-ground', roughness: 0.9 }],
+    meshes: [{
+      id: 'm0', layer: 'ground', material: 'mat-ground',
+      primitives: [{ attributes: { position: posRef(3) } }],
+    }],
+  }
+  const cell = {
+    key: centerKey, z: c.z, x: c.x, y: c.y, status: 'ready',
+    manifest, buffer: makeBuffer(positions),
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  research.cells.set(centerKey, cell)
+  research.wanted = new Set()
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const key = cellKey(c.z, c.x + dx, c.y + dy)
+      research.wanted.add(key)
+      if (key !== centerKey) research.cells.set(key, { key, status: 'loading' })
+    }
+  }
+  research.builtFor = world.anchor
+  research.centerKey = centerKey
+  research.dirty = true
+  const mesh = research.ground.children[0]
+
+  base = 30
+  research.update()
+
+  assert.equal(research.dirty, false)
+  assert.equal(research.cells.get(centerKey), cell)
+  assert.equal(cell.status, 'ready')
+  assert.ok(cell.buffer)
+  assert.equal(cell.active, true)
+  assert.equal(research.ground.children[0], mesh)
+  assert.ok(mesh.geometry.attributes.position.array[2] > 29)
 })

@@ -127,11 +127,13 @@ export class Research {
     const setChanged = want.size !== this.wanted.size || [...want].some((k) => !this.wanted.has(k))
     if (anchorChanged || this.dirty || setChanged) {
       if (anchorChanged) {
+        // Frame changed: rebuild cells from their cached buffers in the new anchor (no refetch).
         this.disposeCells(true)
         this.removeBuiltHolders()
       } else if (this.dirty) {
-        this.disposeCells(false)
-        this.removeBuiltHolders()
+        // Only the ground heights moved (block / far tile): re-drape what is already shown in
+        // place. Clearing cells here made every object vanish and refetch on each terrain update.
+        this.redrape()
       }
       if (anchorChanged || setChanged) this.dropUnwanted(want)
       this.wanted = want
@@ -207,6 +209,7 @@ export class Research {
     cell.holders = []
     cell.geometries = []
     cell.materials = []
+    cell.drape = []
   }
 
   disposeCells(keepBuffers) {
@@ -222,6 +225,33 @@ export class Research {
     this.cells.clear()
     this.wanted = new Set()
     this.centerKey = ''
+  }
+
+  // Move the already built overlay onto the current ground heights (after a block or far tile
+  // update). Geometry x/y and instance x/y stay; only z follows the terrain.
+  redrape() {
+    const world = this.world
+    const drapeObject = (o) => {
+      const d = o.userData?.researchDrape
+      if (!d) return
+      const h = world.heightAt(d.x, d.y)
+      if (h != null) o.position.z = h + d.zOff
+    }
+    for (const cell of this.cells.values()) {
+      if (!cell.active) continue
+      for (const entry of cell.drape || []) {
+        const pos = entry.geom.getAttribute('position')
+        if (!pos) continue
+        for (let i = 0; i < pos.count; i++) {
+          const h = world.heightAt(pos.getX(i), pos.getY(i))
+          if (h != null) pos.setZ(i, h + entry.zOff[i])
+        }
+        pos.needsUpdate = true
+        entry.geom.computeBoundingSphere()
+      }
+      for (const h of cell.holders || []) drapeObject(h)
+    }
+    for (const b of this.built.values()) if (b.holder) drapeObject(b.holder)
   }
 
   // --- building meshes in the anchor frame ---------------------------------------------------
@@ -288,6 +318,7 @@ export class Research {
     const materialsByDef = new Map()
     const cellMats = []
     const cellGeoms = []
+    const drape = []
     const built = []
     const definitions = new Map((manifest.materials || []).map((m) => [m.id, m]))
 
@@ -321,6 +352,7 @@ export class Research {
         const src = accessor(buffer, refPos)
         const n = src.length / 3
         const pos = new Float32Array(src.length)
+        const zOff = new Float32Array(n)
         for (let i = 0; i < n; i++) {
           const lx = src[3 * i], ly = src[3 * i + 1], lz = src[3 * i + 2]
           const wx = ox + lx, wy = oy + ly
@@ -328,9 +360,11 @@ export class Research {
           pos[3 * i] = wx
           pos[3 * i + 1] = wy
           pos[3 * i + 2] = (h == null ? h0 : h) + lz + lift
+          zOff[i] = lz + lift
         }
         const geom = new THREE.BufferGeometry()
         geom.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+        drape.push({ geom, zOff })
         if (prim.attributes?.normal) {
           const r = prim.attributes.normal
           geom.setAttribute('normal', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 3))
@@ -358,6 +392,7 @@ export class Research {
     cell.meshes = built.map(([, mesh]) => mesh)
     cell.geometries = cellGeoms
     cell.materials = cellMats
+    cell.drape = drape
     cell.holders = []
     cell.active = true
     cell.buildId = (cell.buildId || 0) + 1
@@ -384,7 +419,9 @@ export class Research {
       const clone = proto.clone(true)
       clone.rotation.x = Math.PI / 2            // glTF Y-up -> ENU Z-up (same as the research viewer)
       holder.add(clone)
-      holder.position.set(px, py, h + pz + LIFT.props)
+      const zOff = pz + LIFT.props
+      holder.position.set(px, py, h + zOff)
+      holder.userData.researchDrape = { x: px, y: py, zOff }
       holder.rotation.z = inst.yaw || 0
       holder.scale.setScalar(inst.scale || 1)
       this[targetName].add(holder)
@@ -494,6 +531,7 @@ export class Research {
       clone.rotation.x = Math.PI / 2              // package frame: glTF x=E, y=U, z=-N
       holder.add(clone)
       holder.position.set(x, y, h + 0.03)
+      holder.userData.researchDrape = { x, y, zOff: 0.03 }
       this.buildings.add(holder)
       b.holder = holder
     }
