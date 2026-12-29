@@ -303,6 +303,21 @@ world.on((ev, d) => {
 })
 
 // --- layers ---
+// The panel's layer and rendering switches are remembered in this browser, so a reload keeps
+// them: { "<group>:<label>": boolean }. (Light and time has its own keys in daylight_ui.js.)
+const LAYERS_KEY = 'bnge-viewer-layers'
+let savedLayers = {}
+try {
+  const v = JSON.parse(localStorage.getItem(LAYERS_KEY) || '{}')
+  if (v && typeof v === 'object' && !Array.isArray(v)) savedLayers = v
+} catch (e) { /* none */ }
+function saveLayerSetting(key, on) {
+  savedLayers[key] = !!on
+  try { localStorage.setItem(LAYERS_KEY, JSON.stringify(savedLayers)) } catch (e) { /* none */ }
+}
+function layerOn(key, fallback) {
+  return typeof savedLayers[key] === 'boolean' ? savedLayers[key] : fallback
+}
 // [group, label, detail, the object, on]
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
@@ -337,17 +352,22 @@ function option(label, detail, on, fn) {
   l.append(cb, t)
   return l
 }
-for (const [group, label, detail, get, on] of LAYERS) {
+for (const [group, label, detail, get, fallback] of LAYERS) {
+  const key = `${group}:${label}`
+  const on = layerOn(key, fallback)
   get().visible = on
-  $(group).append(option(label, detail, on, v => { get().visible = v }))
+  $(group).append(option(label, detail, on, v => { get().visible = v; saveLayerSetting(key, v) }))
 }
-for (const [group, label, detail, fn, on] of [
+for (const [group, label, detail, fn, fallback] of [
   ['layersOsm', 'Draw OSM on top', 'Through the ground and buildings', on => osm.setOnTop(on), false],
   ['layersRender', 'Game materials', "The game's own textures. Off: flat colours by kind", setGameMaterials, matSettings.game],
   ['layersRender', 'Wireframe', '', on => setWireframe(on), false],
   ['layersPlaces', 'Place names online', 'Town, region and country from Photon', on => { where.online = on; where.reset(); if (!on) $('location').textContent = '' }, true],
   ['layersPlaces', 'Search from this page', 'For debugging: ask Photon directly, not through the world server', setGeoDirect, geoDirect]]) {
-  $(group).append(option(label, detail, on, fn))
+  const key = `${group}:${label}`
+  const on = layerOn(key, fallback)
+  fn(on)
+  $(group).append(option(label, detail, on, v => { fn(v); saveLayerSetting(key, v) }))
 }
 
 // "/" goes to the search box, as on most map sites
