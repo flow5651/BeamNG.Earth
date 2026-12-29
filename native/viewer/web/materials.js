@@ -11,6 +11,7 @@
 // measured on the plaster and oak bark maps, by the correlation of their red and green slopes), so green is negated.
 import * as THREE from 'three'
 import { texture } from './textures.js'
+import { proceduralFor } from './procmat.js'
 
 const RULES = [
   // (the game's stock shapes, the props: trees, glass, signs, lamps)
@@ -197,7 +198,27 @@ function asRule(m) {
   // (road markings over the asphalt they lie on)
   m.polygonOffset = kind === 'mark'
   m.polygonOffsetFactor = -2; m.polygonOffsetUnits = -4
+  // (the game's stock building textures absent: draw the buildings with the procedural sheets)
+  const proc = proceduralFor(name)
+  if (proc) {
+    if (proc.map) m.map = proc.map
+    if (proc.color != null) m.color.setHex(proc.color)
+    m.vertexColors = !!hasColors && proc.vertexColors !== false
+    if (proc.roughness != null) m.roughness = proc.roughness
+    if (proc.metalness != null) m.metalness = proc.metalness
+    m.userData.kind = kind || 'bld'
+  }
   m.needsUpdate = true
+}
+
+// the game's definition named a stock texture that could not be loaded (no BeamNG.drive folder): go back
+// to the flat / procedural look instead of keeping the definition's bare white base colour
+function ruleFromGame(m) {
+  if (!m.userData.game) return
+  asRule(m)
+  m.userData.def = null
+  materialStats.game--
+  materialStats.rules++
 }
 
 function asGame(m, def) {
@@ -243,7 +264,13 @@ function asGame(m, def) {
     materialStats.pending++
     texture(path, srgb).then(t => {
       materialStats.pending--
-      if (!t || m.userData.def !== def || !m.userData.game) return
+      if (m.userData.def !== def || !m.userData.game) return
+      if (!t) {
+        // the base colour map is what makes the material: without it (the game folder absent) the
+        // definition would draw a flat white shape, so fall back to the rule / procedural sheet
+        if (k === 'map') ruleFromGame(m)
+        return
+      }
       if (t.channel !== channel) { t = t.clone(); t.channel = channel; t.needsUpdate = true }
       m[k] = t
       m.needsUpdate = true
