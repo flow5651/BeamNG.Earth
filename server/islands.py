@@ -28,6 +28,7 @@ MIN_AREA_M2 = 25.0
 ONEWAY_SHARE = 0.4      # at least this share of the loop's length one-way
 ISLAND_BAND_M = 1.2     # the island's curb band (a sidewalk run this wide, inward)
 MIN_INSET_AREA_M2 = 6.0  # an inset loop smaller than this (a thin median): no island ring, only no inner sidewalks
+WALK_CLASSES = {"footway", "path", "steps", "pedestrian"}  # not carriageways: never a ring or roundabout island
 
 
 def _area(xy):
@@ -75,7 +76,7 @@ def _graph(roads_list):
         return k
     edges = []
     for fid, spec, pts, _ in roads_list:
-        if len(pts) < 2:
+        if len(pts) < 2 or getattr(spec, "cls", None) in WALK_CLASSES:
             continue
         a, b = node_of(pts[0]), node_of(pts[-1])
         L = _length(pts)
