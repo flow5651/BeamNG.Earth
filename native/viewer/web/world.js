@@ -497,6 +497,14 @@ export class World {
     }
   }
 
+  // true while the terrain is still changing: the physics block is being requested, far tiles
+  // are swapping/shown or some are still loading. Consumers (research) defer expensive rebuilds.
+  terrainBusy() {
+    if (this.terrainPending || this.swaps.length) return true
+    for (const t of this.far.values()) if (!t.loaded) return true
+    return false
+  }
+
   // the ground height under (x, y) of the current world: the physics block (exact, bilinear), else the finest
   // shown far tile (bilinear on its grid), else null
   heightAt(x, y) {

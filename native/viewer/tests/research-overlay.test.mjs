@@ -423,7 +423,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   assert.equal(mesh.geometry.boundingSphere, true)
 })
 
-test('dirty update: new terrain heights keep cells, buffers and meshes and only re-drape', async () => {
+test('dirty update: a terrain change keeps the cell and buffer, then rebuilds from the cache', async () => {
   const world = makeWorld()
   let base = 10
   world.heightAt = (x, y) => base + x * 0.01 - y * 0.02
@@ -464,6 +464,8 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   research.centerKey = centerKey
   research.dirty = true
   const mesh = research.ground.children[0]
+  const buffer = cell.buffer
+  const firstBuildId = cell.buildId
 
   base = 30
   research.update()
@@ -471,10 +473,21 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   assert.equal(research.dirty, false)
   assert.equal(research.cells.get(centerKey), cell)
   assert.equal(cell.status, 'ready')
-  assert.ok(cell.buffer)
+  assert.equal(cell.buffer, buffer)
   assert.equal(cell.active, true)
-  assert.equal(research.ground.children[0], mesh)
-  assert.ok(mesh.geometry.attributes.position.array[2] > 29)
+  assert.equal(cell.stale, true)
+  assert.equal(research.ground.children[0], mesh, 'the old mesh stays until the deferred rebuild')
+  assert.ok(research.rebuildAt > performance.now())
+
+  research.rebuildAt = performance.now() - 1
+  research.update()
+  assert.equal(research.cells.get(centerKey), cell)
+  assert.equal(cell.status, 'ready')
+  assert.equal(cell.buffer, buffer)
+  assert.equal(cell.active, true)
+  assert.equal(cell.stale, false)
+  assert.ok(cell.buildId > firstBuildId)
+  assert.ok(research.ground.children[0].geometry.attributes.position.array[2] > 29)
 })
 
 test('dirty update: terrain that stops fitting the old subdivision is rebuilt from the cached buffer', async () => {
@@ -490,6 +503,8 @@ test('dirty update: terrain that stops fitting the old subdivision is rebuilt fr
   const c = cellOf(LAT0, LON0, 16)
   const centerKey = cellKey(c.z, c.x, c.y)
   const origin = [LON0, LAT0]
+  const dLat = 100 / KY, dLon = 100 / KX
+  const bbox = [LON0 - dLon, LAT0 - dLat, LON0 + dLon, LAT0 + dLat]
   const positions = [
     -100, -100, 0, 100, -100, 0, 100, 100, 0,
     -100, -100, 0, 100, 100, 0, -100, 100, 0,
@@ -497,6 +512,7 @@ test('dirty update: terrain that stops fitting the old subdivision is rebuilt fr
   const manifest = {
     contract: 'scene.cell/1.0',
     origin,
+    bbox,
     materials: [{ id: 'mat_paving' }],
     meshes: [{
       id: 'm0', layer: 'ground', material: 'mat_paving',

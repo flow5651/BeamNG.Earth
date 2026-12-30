@@ -51,6 +51,11 @@ const DRAPE_MAX_DEPTH = 64
 // rebuild from the cached cell buffer (adaptive subdivision runs again on the current heights).
 const REBUILD_TOL = 0.06
 const REBUILD_DELAY_MS = 600
+// A cell keeps the terrain heights at a few probe points (the cell bbox grid). When the block
+// or far tiles move, comparing the probes is cheap (25 heightAt calls) while scanning every
+// vertex/triangle of every cell on each terrain tick cost ~1 s and stalled the loading.
+const PROBE_GRID = 5
+const PROBE_TOL = 0.03
 
 // Flat 2GIS-style vector surfaces (asphalt, paving, parks, parking, water, roads, markings)
 // are drawn unlit with their palette colours exactly as given, like the 2GIS map, instead of
@@ -195,14 +200,25 @@ export class Research {
         this.disposeCells(true)
         this.removeBuiltHolders()
       } else if (this.dirty) {
-        // Only the ground heights moved (block / far tile): re-drape what is already shown in
-        // place. Clearing cells here made every object vanish and refetch on each terrain update.
-        this.redrape()
-        // If the old subdivision no longer fits the new relief, rebuild the stale cells from
-        // their cached buffers once the terrain has stopped changing for a moment (so streaming
-        // far tiles do not trigger a rebuild per tile).
+        // Only the ground heights moved (block / far tile): a few probe points tell whether a
+        // cell's terrain really changed. A stale cell is rebuilt from its cached buffer once
+        // the terrain has settled; until then the already shown mesh stays in place.
         let stale = false
-        for (const cell of this.cells.values()) if (cell.active && cell.stale) stale = true
+        const block = world.block || null
+        for (const cell of this.cells.values()) {
+          if (!cell.active) continue
+          let changed = (cell.blockRef ?? null) !== block
+          const probes = cell.probes || []
+          if (!changed) {
+            if (!probes.length) changed = true
+            else for (const p of probes) {
+              const h = world.heightAt(p.x, p.y)
+              if (h == null || Math.abs(h - p.h) > PROBE_TOL) { changed = true; break }
+            }
+          }
+          cell.stale = changed
+          if (changed) stale = true
+        }
         if (stale) this.rebuildAt = performance.now() + REBUILD_DELAY_MS
         else this.rebuildAt = 0
       }
@@ -212,17 +228,30 @@ export class Research {
       this.centerKey = key
       this.dirty = false
     }
-    // Debounced rebuild of cells whose adaptive drape no longer matches the settled terrain.
+    // Debounced rebuild of cells whose drape was built against other terrain heights. While
+    // earthd is still streaming the far field / grading the block, keep waiting: rebuilding on
+    // every intermediate terrain update made the map load several times slower.
     if (this.rebuildAt && performance.now() >= this.rebuildAt) {
-      this.rebuildAt = 0
+      // A changed physics block moves the ground the surfaces sit on: rebuild those cells at
+      // once so the map does not look buried under the new terrain while far tiles still stream.
+      // A change from far tiles only can wait until the far field is not busy.
+      const block = world.block || null
+      let blockDirty = false
       for (const cell of this.cells.values()) {
-        if (!cell.active || !cell.stale) continue
-        const origin = cell.manifest?.origin
-        if (!Array.isArray(origin) || origin.length < 2) continue
-        const [ox, oy] = a.geodeticToWorld(origin[1], origin[0], 0)
-        if (world.heightAt(ox, oy) == null) continue
-        this.disposeCellGroup(cell)
-        cell.stale = false
+        if (cell.active && (cell.blockRef ?? null) !== block) { blockDirty = true; break }
+      }
+      if (world.terrainBusy?.() && !blockDirty) {
+        this.rebuildAt = performance.now() + 250
+      } else {
+        this.rebuildAt = 0
+        for (const cell of this.cells.values()) {
+          if (!cell.active || !cell.stale) continue
+          const origin = cell.manifest?.origin
+          if (!Array.isArray(origin) || origin.length < 2) continue
+          const [ox, oy] = a.geodeticToWorld(origin[1], origin[0], 0)
+          if (world.heightAt(ox, oy) == null) continue
+          this.disposeCellGroup(cell)
+        }
       }
     }
     this.pump()
@@ -295,6 +324,8 @@ export class Research {
     cell.materials = []
     cell.drape = []
     cell.stale = false
+    cell.probes = null
+    cell.blockRef = null
   }
 
   disposeCells(keepBuffers) {
@@ -481,6 +512,8 @@ export class Research {
       const mx = (a.lx + b.lx) / 2, my = (a.ly + b.ly) / 2
       return Math.abs(heightOf(mx, my) - (a.h + b.h) / 2)
     }
+    const MIN2 = DRAPE_MIN_EDGE * DRAPE_MIN_EDGE
+    const MAX2 = DRAPE_MAX_EDGE * DRAPE_MAX_EDGE
     const stack = []
     const pushTri = (a, b, c, depth) => stack.push([a, b, c, depth])
     const idx = prim.indices ? accessor(buffer, prim.indices) : null
@@ -493,28 +526,43 @@ export class Research {
       pushTri(makeVertex(i0), makeVertex(i1), makeVertex(i2), 0)
       while (stack.length) {
         const [a, b, c, depth] = stack.pop()
-        const e0 = edgeErr(a, b), e1 = edgeErr(b, c), e2 = edgeErr(c, a)
-        const d0 = Math.hypot(a.lx - b.lx, a.ly - b.ly)
-        const d1 = Math.hypot(b.lx - c.lx, b.ly - c.ly)
-        const d2 = Math.hypot(c.lx - a.lx, c.ly - a.ly)
-        const maxLen = Math.max(d0, d1, d2)
-        const cx = (a.lx + b.lx + c.lx) / 3, cy = (a.ly + b.ly + c.ly) / 3
-        const cErr = Math.abs(heightOf(cx, cy) - (a.h + b.h + c.h) / 3)
-        const longest = d0 >= d1 && d0 >= d2 ? 0 : (d1 >= d2 ? 1 : 2)
-        // Always bisect the longest edge (Rivara): every level shrinks the longest edge by at
-        // most ~0.866 (never below MIN_EDGE), so the depth is bounded and no sliver lineage can
-        // keep splitting a short error edge forever.
-        const needSplit = maxLen > DRAPE_MAX_EDGE || Math.max(e0, e1, e2) > DRAPE_TOL || cErr > DRAPE_TOL
-        if (!needSplit || maxLen < DRAPE_MIN_EDGE || depth >= DRAPE_MAX_DEPTH) {
+        const abx = a.lx - b.lx, aby = a.ly - b.ly
+        const bcx = b.lx - c.lx, bcy = b.ly - c.ly
+        const cax = c.lx - a.lx, cay = c.ly - a.ly
+        const ab2 = abx * abx + aby * aby
+        const bc2 = bcx * bcx + bcy * bcy
+        const ca2 = cax * cax + cay * cay
+        let longest = 0, max2 = ab2
+        if (bc2 > max2) { longest = 1; max2 = bc2 }
+        if (ca2 > max2) { longest = 2; max2 = ca2 }
+        if (max2 <= MIN2 || depth >= DRAPE_MAX_DEPTH) {
           emit(a); emit(b); emit(c)
           continue
         }
-        const pick = longest
+        // While an edge is still over the length cap, split it without sampling errors: the
+        // error checks cost up to 4 heightAt calls per node and most splits are cap-driven.
+        let split = max2 > MAX2
+        if (!split) {
+          if (edgeErr(a, b) > DRAPE_TOL || edgeErr(b, c) > DRAPE_TOL || edgeErr(c, a) > DRAPE_TOL) {
+            split = true
+          } else {
+            const cx = (a.lx + b.lx + c.lx) / 3, cy = (a.ly + b.ly + c.ly) / 3
+            const cErr = Math.abs(heightOf(cx, cy) - (a.h + b.h + c.h) / 3)
+            split = cErr > DRAPE_TOL
+          }
+        }
+        if (!split) {
+          emit(a); emit(b); emit(c)
+          continue
+        }
+        // Always bisect the longest edge (Rivara): every level shrinks the longest edge by at
+        // most ~0.866 (never below MIN_EDGE), so the depth is bounded and no sliver lineage can
+        // keep splitting a short error edge forever.
         const v = [a, b, c]
-        const o = v[(pick + 2) % 3]
-        const m = mixVertex(v[pick], v[(pick + 1) % 3])
-        pushTri(v[pick], m, o, depth + 1)
-        pushTri(m, v[(pick + 1) % 3], o, depth + 1)
+        const o = v[(longest + 2) % 3]
+        const m = mixVertex(v[longest], v[(longest + 1) % 3])
+        pushTri(v[longest], m, o, depth + 1)
+        pushTri(m, v[(longest + 1) % 3], o, depth + 1)
       }
     }
     const geom = new THREE.BufferGeometry()
@@ -625,6 +673,8 @@ export class Research {
     cell.holders = []
     cell.active = true
     cell.stale = false
+    cell.probes = this.collectProbes(a, cell, world, h0)
+    cell.blockRef = world.block || null
     cell.buildId = (cell.buildId || 0) + 1
     const buildId = cell.buildId
 
@@ -635,6 +685,31 @@ export class Research {
       this.placeInstance(a, cell, inst, ox, oy, targetName, buildId)
     }
     return true
+  }
+
+  // Terrain heights at a few points across the cell: the cheap signature of the ground the
+  // cell was draped onto. If any probe moves, the cell's meshes are rebuilt on the new terrain.
+  collectProbes(a, cell, world, h0) {
+    const out = []
+    const push = (lat, lon) => {
+      const [x, y] = a.geodeticToWorld(lat, lon, 0)
+      const h = world.heightAt(x, y)
+      out.push({ x, y, h: h == null ? h0 : h })
+    }
+    const bb = cell.manifest?.bbox
+    if (Array.isArray(bb) && bb.length >= 4) {
+      const [lon0, lat0, lon1, lat1] = bb
+      const n = PROBE_GRID - 1
+      for (let j = 0; j < PROBE_GRID; j++) {
+        for (let i = 0; i < PROBE_GRID; i++) {
+          push(lat0 + (lat1 - lat0) * (j / n), lon0 + (lon1 - lon0) * (i / n))
+        }
+      }
+    } else {
+      const o = cell.manifest?.origin
+      if (Array.isArray(o) && o.length >= 2) push(o[1], o[0])
+    }
+    return out
   }
 
   placeInstance(a, cell, inst, ox, oy, targetName, buildId) {
