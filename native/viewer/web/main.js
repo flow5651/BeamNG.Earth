@@ -1,13 +1,12 @@
-// The viewer page: the scene, the world (world.js: earthd's files as the game gets them), the OSM overlay,
-// the fly camera and the minimap.
+// The viewer page: the scene, the world (world.js: earthd's files as the game gets them),
+// the 2GIS scene overlay, the fly camera and the minimap.
 import * as THREE from 'three'
 import { Net } from './net.js'
 import { World, stats } from './world.js'
-import { Osm } from './osm.js'
 import { Research } from './research.js'
 import { FlyControls } from './controls.js'
 import { Minimap } from './minimap.js'
-import { setWireframe, loadModMaterials, materialStats, setGameMaterials, settings as matSettings } from './materials.js'
+import { loadModMaterials, materialStats, setGameMaterials, settings as matSettings } from './materials.js'
 import { setRenderer, textureStats } from './textures.js'
 import * as gc from './geocode.js'
 import { itemOf } from './props.js'
@@ -54,7 +53,9 @@ const net = new Net(msg => world.onMessage(msg))
 world = new World(net, root)
 // the guide sign while earthd can't be reached, with the button that starts it (offline.js)
 const offline = new Offline(net, viewerConfig)
-const osm = new Osm(world, root)
+// Layers of earthd's world the 2GIS map does not populate (far Overture buildings, street props rows,
+// guard rails, US highway signs) and the OSM/Overture debug overlay are not shown.
+for (const k of ['block', 'farbld', 'props', 'rails', 'signs']) world.layers[k].visible = false
 const research = new Research(world, root)
 const controls = new FlyControls(camera, canvas, pick)
 const minimap = new Minimap($('minimap'), (lat, lon) => teleport(lat, lon))
@@ -130,7 +131,7 @@ window.addEventListener('keydown', e => {
 // and the sun, sky and shadows (sky.js: the time of day)
 const lights = new NightLights(root, world.props)
 const sky = new Sky(scene, root, renderer, hemi, sun)
-window.viewer = { camera, controls, world, osm, research, minimap, scene, lights, sky, offline }      // (for the browser console)
+window.viewer = { camera, controls, world, research, minimap, scene, lights, sky, offline }      // (for the browser console)
 
 const LAST = 'bnge-viewer-last'
 // Where a first visit goes when the URL carries no #lat,lon and nothing is remembered:
@@ -290,14 +291,11 @@ world.on((ev, d) => {
     minimap.pending = null
     minimap.follow = true
     if (minimap.z < 13) minimap.z = 15
-    osm.clear()
     pick(null)
   } else if (ev === 'rebased') {
     camera.position.set(d.x, d.y, d.z)
     controls.apply()
-    osm.dirty = true
   } else if (ev === 'far_done' || ev === 'block' || ev === 'anchor') {
-    osm.dirty = true
     research.markDirty()
   }
 })
@@ -321,19 +319,11 @@ function layerOn(key, fallback) {
 // [group, label, detail, the object, on]
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
-  ['layersWorld', 'Ground areas (earthd tiles)', 'Lawns, paving, asphalt and parking streamed as 2GIS area objects', () => world.layers.nearGround, true],
-  ['layersWorld', 'Physics block', 'The heightmap the tyres drive on', () => world.layers.block, false],
-  ['layersWorld', 'Roads and sidewalks (earthd tiles)', 'Ordinary roads streamed from the map server by tiles', () => world.layers.roads, true],
-  ['layersWorld', 'Buildings, decks and wires', '', () => world.layers.content, true],
-  ['layersWorld', 'Far buildings and skyline', '', () => world.layers.farbld, true],
-  ['layersWorld', 'Street furniture', 'Lights, poles, hydrants, benches, signals', () => world.layers.props, true],
-  ['layersWorld', 'Guard rails and barriers', '', () => world.layers.rails, true],
-  ['layersWorld', 'Highway signs', 'Exits, mileposts, merges, speed limits', () => world.layers.signs, true],
-  ['layersOsm', 'OSM roads', 'Click one to see its tags', () => osm.ways, true],
-  ['layersOsm', 'Connectors', 'Overture road nodes', () => osm.nodes, true],
+  ['layersWorld', 'Ground areas', 'Lawns, paving, asphalt and parking streamed as 2GIS area objects', () => world.layers.nearGround, true],
+  ['layersWorld', 'Roads and sidewalks', 'Ordinary roads streamed from the map server by tiles', () => world.layers.roads, true],
+  ['layersWorld', 'Buildings, decks and point objects', 'Streamed 2GIS tiles and baked point-object models', () => world.layers.content, true],
   ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
-  ['layersResearch', 'Our trees and props', 'Trees by our tree areas and street props (Python scene backend)', () => research.props, false],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],
 ]
 // a switch row: the box, its label and an optional line of detail (also daylight_ui.js)
@@ -357,9 +347,7 @@ for (const [group, label, detail, get, fallback] of LAYERS) {
   $(group).append(option(label, detail, on, v => { get().visible = v; saveLayerSetting(key, v) }))
 }
 for (const [group, label, detail, fn, fallback] of [
-  ['layersOsm', 'Draw OSM on top', 'Through the ground and buildings', on => osm.setOnTop(on), false],
   ['layersRender', 'Game materials', "The game's own textures. Off: flat colours by kind", setGameMaterials, matSettings.game],
-  ['layersRender', 'Wireframe', '', on => setWireframe(on), false],
   ['layersPlaces', 'Place names online', 'Town, region and country from Photon', on => { where.online = on; where.reset(); if (!on) $('location').textContent = '' }, true],
   ['layersPlaces', 'Search from this page', 'For debugging: ask Photon directly, not through the world server', setGeoDirect, geoDirect]]) {
   const key = `${group}:${label}`
@@ -403,43 +391,11 @@ function placeRows(p) {
   return [['lat, lon', `${lat.toFixed(6)}, ${lon.toFixed(6)}`], ['world', `${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.z.toFixed(2)}`]]
 }
 
-function osmLink(rec) {
-  const m = /^([wnr])(\d+)/.exec(rec || '')
-  if (!m) return rec
-  const a = document.createElement('a')
-  a.href = `https://www.openstreetmap.org/${{ w: 'way', n: 'node', r: 'relation' }[m[1]]}/${m[2]}`
-  a.target = '_blank'
-  a.rel = 'noopener'
-  a.textContent = rec
-  a.style.color = 'var(--water)'
-  return a
-}
-
 function pick(e) {
-  if (!e) { $('pick').classList.add('hidden'); osm.highlight(null); return }
+  if (!e) { $('pick').classList.add('hidden'); return }
   const r = canvas.getBoundingClientRect()
   const ndc = new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
   ray.setFromCamera(ndc, camera)
-  const o = osm.pick(ray)
-  if (o && o.kind === 'way') {
-    const t = o.item.tags
-    osm.highlight(o.item)
-    const rows = [['class', t.class], ['subtype', t.subtype], ['name', t.name],
-      ['OSM', t.src_dataset === 'OpenStreetMap' ? osmLink(t.src_record) : t.src_record], ['Overture id', o.item.id]]
-    for (const [k, v] of Object.entries(t)) {
-      if (!['class', 'subtype', 'name', 'src_record', 'src_dataset'].includes(k)) rows.push([k, v])
-    }
-    for (const [k, v] of Object.entries(o.item.rules || {})) rows.push([`rule ${k}`, v])
-    rows.push(['vertices', o.item.g.reduce((s, p) => s + p.length / 2, 0)])
-    showPick(t.name || t.class || 'way', [...rows, ...placeRows(o.point)])
-    return
-  }
-  if (o && o.kind === 'node') {
-    osm.highlight(null)
-    showPick('connector', [['Overture id', o.item.id], ...placeRows(o.point)])
-    return
-  }
-  osm.highlight(null)
   const targets = [world.layers.signs, world.layers.props, world.layers.rails, world.layers.content, world.layers.roads, world.layers.farbld, world.layers.ground].filter(g => g.visible)
   const hit = ray.intersectObjects(targets, true)[0]
   if (!hit) { pick(null); return }
@@ -483,7 +439,6 @@ function frame(now) {
   slow += dt
   if (slow > 0.25) {
     slow = 0
-    osm.update(p)
     research.update()
     world.updateSeams()
     if (world.anchor) world.props.update(p.x, p.y)
@@ -535,7 +490,7 @@ function ui(agl) {
   minimap.offline = !net.connected
   if (world.hello && net.connected) $('conn').title = `World server ${viewerConfig.earthd || ''}: session ${world.sessionId}, ${world.hello.nearVisual || ''} mode`
   $('status').textContent = net.connected ? world.status : ''
-  const c = world.counts(), o = osm.counts(), p = camera.position
+  const c = world.counts(), p = camera.position
   const rows = []
   $('infoEmpty').classList.toggle('hidden', net.connected)
   if (!net.connected) { $('info').textContent = ''; return }
@@ -557,7 +512,6 @@ function ui(agl) {
     `${materialStats.pending ? `, ${materialStats.pending} textures loading` : ''}`])
   rows.push(['textures', `${ts.loaded} (${(ts.bytes / 1e6).toFixed(0)} MB; ${Object.entries(ts.formats).map(([k, v]) => `${k} ${v}`).join(', ')})` +
     `${ts.failed ? `, ${ts.failed} missing` : ''}${ts.unsupported ? `, ${ts.unsupported} in formats this browser lacks` : ''}`])
-  rows.push(['OSM', `${o.ways} ways in ${o.ok} cells${o.missing ? `, ${o.missing} not cached yet` : ''}`])
   rows.push(['files', `${stats.shapes} shapes, ${(stats.bytes / 1e6).toFixed(1)} MB, ${c.queue} queued`])
   if (stats.failed) rows.push(['failed', `${stats.failed}: ${stats.lastError}`])
   rows.push(['speed', `x${controls.speedScale.toFixed(2)}`])
