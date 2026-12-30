@@ -191,7 +191,7 @@ test('buildCell: вершины сцены драпируются на рель�
     }],
     meshes: [{
       id: 'm0',
-      layer: 'roads',
+      layer: 'ground',
       material: 'mat-hd',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
@@ -202,10 +202,9 @@ test('buildCell: вершины сцены драпируются на рель�
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
   assert.equal(cell.active, true)
-  assert.equal(research.roads.children.length, 1)
-  assert.equal(research.ground.children.length, 0)
-  const mesh = research.roads.children[0]
-  assert.match(mesh.name, /research roads m0/)
+  assert.equal(research.ground.children.length, 1)
+  const mesh = research.ground.children[0]
+  assert.match(mesh.name, /research ground m0/)
   const got = Array.from(mesh.geometry.attributes.position.array)
   for (let i = 0; i < 3; i++) {
     const lx = positions[3 * i]
@@ -215,7 +214,7 @@ test('buildCell: вершины сцены драпируются на рель�
     const wy = oy + ly
     assert.ok(Math.abs(got[3 * i] - wx) < 1e-4)
     assert.ok(Math.abs(got[3 * i + 1] - wy) < 1e-4)
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.20)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.10)) < 1e-4)
   }
   const mat = mesh.material
   assert.equal(mat.alphaTest, 0.4)
@@ -227,7 +226,7 @@ test('buildCell: вершины сцены драпируются на рель�
   assert.equal(mat.name, 'mat-hd')
 })
 
-test('buildCell: hd_roads заменяет сырой roads, без hd_roads рисуется плоский roads', async () => {
+test('buildCell: наши дороги (hd_roads/roads) не рисуются, их строит earthd', async () => {
   const world = makeWorld()
   const origin = [LON0, LAT0]
   const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
@@ -248,9 +247,8 @@ test('buildCell: hd_roads заменяет сырой roads, без hd_roads р�
     buffer: buf,
   }
   assert.equal(r1.buildCell(world.anchor, cell1), true)
-  assert.equal(r1.roads.children.length, 1)
-  assert.match(r1.roads.children[0].name, /research roads raw-roads/)
   assert.equal(r1.ground.children.length, 1)
+  assert.match(r1.ground.children[0].name, /research ground g/)
 
   const r2 = new Research(world, makeRoot())
   const cell2 = {
@@ -259,11 +257,11 @@ test('buildCell: hd_roads заменяет сырой roads, без hd_roads р�
     buffer: buf,
   }
   assert.equal(r2.buildCell(world.anchor, cell2), true)
-  assert.equal(r2.roads.children.length, 1)
-  assert.match(r2.roads.children[0].name, /research hd_roads hd/)
+  assert.equal(r2.ground.children.length, 0)
+  assert.equal(r2.roads, undefined)
 })
 
-test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette material', async () => {
+test('buildCell: markings go to ground and 2GIS surfaces use the unlit palette material', async () => {
   const world = makeWorld()
   const research = new Research(world, makeRoot())
   const origin = [LON0, LAT0]
@@ -283,12 +281,14 @@ test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette ma
     buffer: buf,
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
-  assert.equal(research.roads.children.length, 1)
-  const marking = research.roads.children[0]
-  assert.match(marking.name, /research markings m-mark/)
+  assert.equal(research.ground.children.length, 2)
+  const marking = research.ground.children.find((m) => /markings m-mark/.test(m.name))
+  assert.ok(marking)
   assert.equal(marking.material.isBasic, true)
   assert.equal(marking.material.toneMapped, false)
-  const ground = research.ground.children[0]
+  assert.equal(marking.material.depthWrite, false)
+  assert.equal(marking.renderOrder, 20)
+  const ground = research.ground.children.find((m) => /ground m-ground/.test(m.name))
   assert.equal(ground.material.isBasic, true)
   assert.equal(ground.material.toneMapped, false)
   assert.equal(ground.material.depthWrite, false)
@@ -301,7 +301,7 @@ test('buildCell: ground overlays draw in 2GIS stacking order without depth write
   const world = makeWorld()
   const research = new Research(world, makeRoot())
   const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
-  const ids = ['mat_ground', 'mat_park', 'mat_paving', 'mat_asphalt', 'mat_playground', 'mat_water']
+  const ids = ['mat_ground', 'mat_park', 'mat_paving', 'mat_asphalt', 'mat_playground', 'mat_water', 'mat_marking']
   const cell = {
     key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
     manifest: {
@@ -327,6 +327,7 @@ test('buildCell: ground overlays draw in 2GIS stacking order without depth write
   assert.ok(order('mat_paving') < order('mat_asphalt'))
   assert.ok(order('mat_asphalt') < order('mat_playground'))
   assert.ok(order('mat_playground') < order('mat_water'))
+  assert.ok(order('mat_water') < order('mat_marking'))
 })
 
 test('buildCell: big surface polygons are split and draped so the relief cannot poke through', async () => {
@@ -387,7 +388,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
     origin,
     materials: [{ id: 'mat-hd', roughness: 0.7 }],
     meshes: [{
-      id: 'm0', layer: 'roads', material: 'mat-road',
+      id: 'm0', layer: 'ground', material: 'mat-hd',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
   }
@@ -397,7 +398,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
   research.cells.set(cell.key, cell)
-  const mesh = research.roads.children[0]
+  const mesh = research.ground.children[0]
   const holder = {
     position: { x: 5, y: 6, z: 0 },
     userData: { researchDrape: { x: 5, y: 6, zOff: 0.06 } },
@@ -407,7 +408,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   base = 25
   research.redrape()
 
-  assert.equal(research.roads.children[0], mesh)
+  assert.equal(research.ground.children[0], mesh)
   assert.equal(cell.active, true)
   assert.equal(cell.status, 'ready')
   assert.ok(cell.buffer)
@@ -416,7 +417,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   for (let i = 0; i < 3; i++) {
     const wx = ox + positions[3 * i]
     const wy = oy + positions[3 * i + 1]
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.20)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.10)) < 1e-4)
   }
   assert.ok(Math.abs(holder.position.z - (world.heightAt(5, 6) + 0.06)) < 1e-4)
   assert.equal(mesh.geometry.attributes.position.needsUpdate, true)

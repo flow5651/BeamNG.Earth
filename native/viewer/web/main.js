@@ -307,7 +307,7 @@ world.on((ev, d) => {
 // --- layers ---
 // The panel's layer and rendering switches are remembered in this browser, so a reload keeps
 // them: { "<group>:<label>": boolean }. (Light and time has its own keys in daylight_ui.js.)
-const LAYERS_KEY = 'bnge-viewer-layers-v2'
+const LAYERS_KEY = 'bnge-viewer-layers-v3'
 let savedLayers = {}
 try {
   const v = JSON.parse(localStorage.getItem(LAYERS_KEY) || '{}')
@@ -324,10 +324,9 @@ function layerOn(key, fallback) {
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
   ['layersWorld', 'Ground areas (earthd)', 'Raw 2GIS area tiles (fallback when the 2GIS scene ground is off)', () => world.layers.nearGround, false],
-  ['layersWorld', 'Roads and sidewalks (earthd)', 'Raw earthd road tiles built from 2GIS map data (fallback when the 2GIS HD roads are off)', () => world.layers.roads, false],
+  ['layersWorld', 'Roads and sidewalks (earthd)', 'Roads, sidewalks, intersections and bridges built by earthd from the 2GIS map data', () => world.layers.roads, true],
   ['layersWorld', 'Buildings, decks and point objects', 'Streamed 2GIS tiles and baked point-object models', () => world.layers.content, true],
-  ['layersResearch', 'Roads and sidewalks (2GIS HD)', '2GIS roads, paths, markings, parking bays and crossings from the scene backend', () => research.roads, true],
-  ['layersResearch', 'Ground surfaces and parking (2GIS)', '2GIS lawns, pavers, asphalt, parking lots and playgrounds from the scene backend', () => research.ground, true],
+  ['layersResearch', 'Ground surfaces and parking (2GIS)', '2GIS lawns, pavers, asphalt, parking lots, playgrounds and park markings from the scene backend', () => research.ground, true],
   ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],

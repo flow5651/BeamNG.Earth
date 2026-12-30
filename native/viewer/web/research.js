@@ -7,7 +7,7 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
-import { accessor, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer } from './research-scene.js'
+import { accessor, cellKey, cellOf, dedupeBuiltModels } from './research-scene.js'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8787'
 const CELL_Z = 16            // z16 cells already carry signs (sidecar from z>=16), HD roads, trees and props
@@ -19,11 +19,9 @@ const BUILT_LOAD_CONCURRENCY = 2  // nearest first; big GLBs (churches/malls) mu
 const CELL_RETRY_MS = 2000
 const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching three.js release
 
-// Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
+// Metres above earthd's terrain per backend layer (avoids z-fighting with its ground).
 const LIFT = {
-  hd_roads: 0.16,
-  markings: 0.26,            // painted lines stay just above the draped ground/HD road surface
-  roads: 0.20,               // fallback when a cell has no hd_roads mesh
+  markings: 0.26,            // painted lines stay just above the draped ground surface
   ground: 0.10,
   signs: 0.04,
   fences: 0.06,
@@ -81,6 +79,7 @@ const GROUND_ORDER = {
   mat_parking: 15,
   mat_playground: 16,
   mat_water: 17,
+  mat_marking: 20,           // park markings on top of the surfaces they paint
 }
 
 function groundOrder(id) {
@@ -95,14 +94,13 @@ function srgbToLinear(v) {
   return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
 }
 
-// scene.cell layer -> overlay group. `hd_roads` replaces the flat `roads` layer (it carries
-// lanes, markings, intersections and pockets, and already skips ordinary roads inside
-// immersive polygons); raw `roads` is only the fallback for cells without HD roads.
-// Raw `buildings` are not drawn: earthd draws them itself. `markings` are the painted
-// lines of the 2GIS immersive layer (parking bays, lane lines) and belong to the roads group.
+// scene.cell layer -> overlay group. Roads (`hd_roads`, raw `roads`) and raw `buildings`
+// are not drawn: earthd builds them itself from the 2GIS map data. What remains is the
+// 2GIS immersive overlay — ground surfaces and their painted lines (`markings`), signs,
+// fences, power lines and stairs. `markings` join the ground group so they stack with
+// the surfaces they belong to (mat_marking draws above them).
 const LAYER_GROUP = {
-  hd_roads: 'roads',
-  markings: 'roads',
+  markings: 'ground',
   ground: 'ground',
   signs: 'signs',
   fences: 'props',
@@ -149,14 +147,13 @@ export class Research {
 
     this.group = new THREE.Group()
     this.group.name = 'research'
-    this.roads = new THREE.Group()
     this.ground = new THREE.Group()
     this.water = new THREE.Group()
     this.signs = new THREE.Group()
     this.props = new THREE.Group()
     this.buildings = new THREE.Group()
     const groups = [
-      ['roads', this.roads], ['ground', this.ground], ['water', this.water], ['signs', this.signs],
+      ['ground', this.ground], ['water', this.water], ['signs', this.signs],
       ['props', this.props], ['buildings', this.buildings],
     ]
     for (const [name, g] of groups) {
@@ -594,12 +591,9 @@ export class Research {
       for (const m of cellMats) m.dispose()
     }
 
-    const roadFallback = roadFallbackLayer(manifest)
     for (const meshDef of manifest.meshes || []) {
       const def = definitions.get(meshDef.material) || { id: meshDef.material }
-      let groupName = meshDef.layer === 'roads'
-        ? (roadFallback === 'roads' ? 'roads' : undefined)
-        : LAYER_GROUP[meshDef.layer]
+      let groupName = LAYER_GROUP[meshDef.layer]
       // Water is its own switch: it stays on when the ground and parking overlay is hidden,
       // and the ground layer's pastel fills never draw over the rivers (mat_water is the
       // provider-neutral surface material of the scene backend).

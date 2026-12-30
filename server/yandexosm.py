@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-2"          # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-3"          # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -74,7 +74,9 @@ RELEASE = "2gis-2"          # bump when the mapping below or the server's output
                             #    (the area material groups and point objects stream in the tiles);
                             # 10 (2gis-2): the stream is the server's 2GIS provider (/api/2gis), not the
                             #    merged Yandex/OSM stream; buildings read z15 tiles (2GIS z14 has none);
-                            #    rows tag src_dataset "2gis" (no Overture/OSM fallback for roads/sidewalks))
+                            #    rows tag src_dataset "2gis" (no Overture/OSM fallback for roads/sidewalks));
+                            # 11 (2gis-3): the server's .osm stream skips the 2GIS Immersive_* park
+                            #    layers and roads/paths inside them (our scene overlay draws those).
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
