@@ -57,6 +57,7 @@ const offline = new Offline(net, viewerConfig)
 // guard rails, US highway signs) and the OSM/Overture debug overlay are not shown.
 for (const k of ['block', 'farbld', 'props', 'rails', 'signs']) world.layers[k].visible = false
 const research = new Research(world, root)
+research.props.visible = false      // (scene trees/props are not used: 2GIS point objects stream from the tiles)
 const controls = new FlyControls(camera, canvas, pick)
 const minimap = new Minimap($('minimap'), (lat, lon) => teleport(lat, lon))
 minimap.z = 3
@@ -319,9 +320,11 @@ function layerOn(key, fallback) {
 // [group, label, detail, the object, on]
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
-  ['layersWorld', 'Ground areas', 'Lawns, paving, asphalt and parking streamed as 2GIS area objects', () => world.layers.nearGround, true],
-  ['layersWorld', 'Roads and sidewalks', 'Ordinary roads streamed from the map server by tiles', () => world.layers.roads, true],
+  ['layersWorld', 'Ground areas (earthd)', 'Raw 2GIS area tiles (fallback when the 2GIS scene ground is off)', () => world.layers.nearGround, false],
+  ['layersWorld', 'Roads and sidewalks (earthd)', 'Raw earthd road tiles (fallback when the 2GIS HD roads are off)', () => world.layers.roads, false],
   ['layersWorld', 'Buildings, decks and point objects', 'Streamed 2GIS tiles and baked point-object models', () => world.layers.content, true],
+  ['layersResearch', 'Roads and sidewalks (2GIS HD)', '2GIS roads, paths, markings, parking bays and crossings from the scene backend', () => research.roads, true],
+  ['layersResearch', 'Ground surfaces and parking (2GIS)', '2GIS lawns, pavers, asphalt, parking lots and playgrounds from the scene backend', () => research.ground, true],
   ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],
