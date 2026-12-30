@@ -26,15 +26,6 @@ export function cellKey(z, x, y) {
   return `${z}/${x}/${y}`
 }
 
-// Which raw road layer to draw for a cell: `hd_roads` replaces the flat `roads`
-// layer (it already carries lanes/markings/intersections), but if a cell has no
-// HD mesh we still draw its raw `roads` so there are no empty streets.
-export function roadFallbackLayer(manifest) {
-  const layers = new Set((manifest?.meshes || []).map((m) => m.layer))
-  if (layers.has('hd_roads')) return null
-  return layers.has('roads') ? 'roads' : null
-}
-
 // Distance in metres between two WGS84 points (local equirectangular approximation).
 export function builtDistM(lat1, lon1, lat2, lon2) {
   const mlat = 111320

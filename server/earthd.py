@@ -3854,7 +3854,7 @@ class Server:
                 # generic groups; the provider's vocabulary never reaches the mod: pointobjects)
                 try:
                     import pointobjects
-                    orows = pointobjects.tile_rows(anchor.frame, tx, ty, elev)
+                    orows = pointobjects.tile_rows(anchor.frame, tx, ty, elev, md=self.mapdata)
                     if orows:
                         props.extend(orows)
                 except Exception as ex:
@@ -4190,7 +4190,8 @@ class Server:
         if self.out_dir and self.vfs_dir:   # (the vector provider's own sight models, beside the tile's 3dmr ones)
             try:
                 import pointobjects
-                _ore = pointobjects.tile_entries(anchor.frame, tx, ty, elev, self.out_dir, self.vfs_dir)
+                _ore = pointobjects.tile_entries(anchor.frame, tx, ty, elev, self.out_dir, self.vfs_dir,
+                                                 md=self.mapdata)
                 if _ore:
                     custom_entries = custom_entries + _ore
             except Exception as ex:
@@ -4804,7 +4805,7 @@ class Server:
             pts.append((float(la), float(lo)))
         reach = self.layout.block * heightmap.SQUARE / 2 + AHEAD_MARGIN_M
         zoom = anchor.hm_zoom
-        layers = (AHEAD_LAYERS if self.buildings else ("roads",)) if self.mapdata is not None else ()
+        layers = (AHEAD_LAYERS if self.buildings else ("roads", "land_use")) if self.mapdata is not None else ()
         self.ahead_busy = True
 
         def run():
@@ -5297,7 +5298,7 @@ class Server:
         import areamesh
         size = self.layout.block * heightmap.SQUARE
         return areamesh.export(self.out_dir, anchor.id, cx, cy, anchor.frame, keep, size,
-                               info["zBase"], info["maxHeight"])
+                               info["zBase"], info["maxHeight"], md=self.mapdata)
 
     def _make_heightmap_here(self, anchor, cx, cy, progress, t0, q, base=None, provisional=False, ground_at=(0.0, 0.0),
                              ground=False):
@@ -9825,7 +9826,7 @@ class Connection:
         aid = self.active
         zoom = self.s.anchors[aid].hm_zoom if aid in self.s.anchors else demmod.FINE_ZOOM
         reach = self.s.layout.block * heightmap.SQUARE / 2 + AHEAD_MARGIN_M
-        layers = (AHEAD_LAYERS if self.s.buildings else ("roads",)) if self.s.mapdata is not None else ()
+        layers = (AHEAD_LAYERS if self.s.buildings else ("roads", "land_use")) if self.s.mapdata is not None else ()
         pts = routeaheadmod.arc_length_points(points, ROUTE_WHOLE_MAX_M if mode == "route" else ROUTE_AHEAD_MAX_M)
         dem_keys, cell_layer_pairs = routeaheadmod.need(self.s.dem, self.s.mapdata, pts, reach, zoom, layers)
         imagery = getattr(self.s, "imagery", None)

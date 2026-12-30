@@ -32,6 +32,8 @@ import threading
 
 import numpy as np
 
+import mapcells
+
 log = logging.getLogger("earthd.areaground")
 
 VERSION = 1                     # (bump when the dataset's meaning or the material split changes)
@@ -47,6 +49,7 @@ GRASS = frozenset({"green", "forest", "lawn", "flowerbed", "park", "wood",
 PAVERS = frozenset({"paved", "square"})
 ASPHALT = frozenset({"asphalt"})
 GROUPS = (("grass", GRASS), ("pavers", PAVERS), ("asphalt", ASPHALT))
+_GROUP_OF = {t.lower(): name for name, types in GROUPS for t in types}
 
 _lock = threading.Lock()
 _loaded = None                  # (signature, groups, flat, grid) once per process
@@ -153,8 +156,64 @@ def _load():
     return _loaded
 
 
-def _items(la0, la1, lo0, lo1):
+def _feature_items(feats):
+    """[(group, item)] of one land_use Features layer of mapdata: every area whose neutral `area_type`
+    is one of the material groups. Cached on the Features object (the layer is decoded once per cell and
+    reused by every block reading it)."""
+    got = getattr(feats, "_areaground_items", None)
+    if got is not None:
+        return got
+    items = []
+    if feats is not None and len(feats):
+        at = feats.attrs.get("area_type")
+        for i in range(len(feats)):
+            a = str(at[i]).strip().lower() if at is not None and str(at[i]) != "" else ""
+            group = _GROUP_OF.get(a)
+            if group is None:
+                continue
+            for part in feats.parts(i):
+                if not part:
+                    continue
+                ring = np.asarray(part[0], np.float64)
+                if len(ring) < 3:
+                    continue
+                lon, lat = ring[:, 0], ring[:, 1]
+                items.append((group, (float(lat.min()), float(lon.min()),
+                                      float(lat.max()), float(lon.max()), ring)))
+    try:
+        feats._areaground_items = items
+    except Exception:
+        pass
+    return items
+
+
+def _stream_items(md, la0, la1, lo0, lo1, kind="background", on_missing=None):
+    """[(group, item)] from the map data's land_use cells (yandexosm tiles) reaching the box. A cell not in
+    the cache names itself to on_missing (the caller queues it and marks the build not kept) and is skipped."""
+    try:
+        keys = mapcells.cells_for_bbox(float(la0), float(lo0), float(la1), float(lo1))
+    except ValueError:
+        return []
+    out = []
+    for key in keys:
+        if not md.has(key, "land_use"):
+            if on_missing is not None:
+                on_missing(key)
+            continue
+        try:
+            feats = md.cell(key, layers=("land_use",), kind=kind).layers.get("land_use")
+        except Exception as e:
+            log.debug("2GIS areas: land_use %s: %s: %s", key, type(e).__name__, e)
+            continue
+        if feats is not None:
+            out.extend(_feature_items(feats))
+    return out
+
+
+def _items(la0, la1, lo0, lo1, md=None, on_missing=None, kind="background"):
     """[(group, item)] whose boxes reach the box (degrees), de-duplicated across the grid cells."""
+    if md is not None:
+        return _stream_items(md, la0, la1, lo0, lo1, kind=kind, on_missing=on_missing)
     _, _, flat, grid = _load()
     if not flat:
         return []
@@ -178,28 +237,37 @@ def _items(la0, la1, lo0, lo1):
     return out
 
 
-def signature():
+def signature(md=None):
     """The dataset's identity for the disk block cache (path, mtime, size; VERSION), or None when off.
-    A rebuilt dataset invalidates every block so the new layers are painted; the painters below are
-    pure, so no other state is needed."""
+    With map data (md): the streamed land_use layer's identity (the map server's release; its own versions
+    are part of the block cache's key too). A rebuilt dataset invalidates every block so the new layers are
+    painted; the painters below are pure, so no other state is needed."""
+    if md is not None:
+        try:
+            import yandexosm
+            rel = yandexosm.RELEASE if getattr(md, "yandexosm", None) is not None else None
+        except Exception:
+            rel = None
+        return ("stream", VERSION, rel)
     return _signature(_default_path())
 
 
-def pads(la0, la1, lo0, lo1):
+def pads(la0, la1, lo0, lo1, md=None, on_missing=None, kind="background"):
     """{"grass": [(lat (k,), lon (k,))], "pavers": [...], "asphalt": [...]} of the rings whose boxes reach
     the box (degrees). Never raises: a missing or broken dataset is simply no pads."""
     out = {"grass": [], "pavers": [], "asphalt": []}
-    for name, it in _items(la0, la1, lo0, lo1):
+    for name, it in _items(la0, la1, lo0, lo1, md=md, on_missing=on_missing, kind=kind):
         out[name].append(_arrays(it[4]))
     return out
 
 
-def ordered(la0, la1, lo0, lo1):
+def ordered(la0, la1, lo0, lo1, md=None, on_missing=None, kind="background"):
     """[(lat (k,), lon (k,), group)] of the rings whose boxes reach the box (degrees), largest first. The
     painter draws the later rings over the earlier, so the narrower polygon wins: a flowerbed inside a
-    pedestrian square stays grass, a paved path inside a park stays paved."""
+    pedestrian square stays grass, a paved path inside a park stays paved. With `md` the areas come from
+    the map data's land_use layer; without it, the legacy static dataset."""
     items = []
-    for name, it in _items(la0, la1, lo0, lo1):
+    for name, it in _items(la0, la1, lo0, lo1, md=md, on_missing=on_missing, kind=kind):
         la, lo = _arrays(it[4])
         items.append((_ring_area(la, lo), la, lo, name))
     items.sort(key=lambda it: it[0], reverse=True)
@@ -230,14 +298,15 @@ def _clip(poly, x0, y0, x1, y1):
     return poly
 
 
-def local_rings(frame, la0, la1, lo0, lo1, x0, y0, size, groups=("pavers", "asphalt")):
+def local_rings(frame, la0, la1, lo0, lo1, x0, y0, size, groups=("pavers", "asphalt"),
+                md=None, on_missing=None, kind="background"):
     """[(group, [[x, y], ...])] of the rings in the box, in block-local metres (x east, y north, the
     block's south-west corner at (x0, y0) in `frame`'s ENU), clipped to [0, size]^2 and rounded to
     1 cm. `groups` picks the material groups (ordered: the same rings, the same order, the mask
     painters use). The mesh drawn from these is the polygon's own line; the cover made from them
     clears the mask's raster edge beneath it. Never raises: no dataset is simply no rings."""
     out = []
-    for la, lo, name in ordered(la0, la1, lo0, lo1):
+    for la, lo, name in ordered(la0, la1, lo0, lo1, md=md, on_missing=on_missing, kind=kind):
         if name not in groups:
             continue
         e, n, _ = frame.geodetic_to_enu(np.asarray(la, np.float64), np.asarray(lo, np.float64), 0.0)
@@ -254,10 +323,10 @@ def local_rings(frame, la0, la1, lo0, lo1, x0, y0, size, groups=("pavers", "asph
     return out
 
 
-def digest(la0, la1, lo0, lo1):
+def digest(la0, la1, lo0, lo1, md=None, on_missing=None, kind="background"):
     """A hash of the dataset identity and the rings in the box (tests/keys that want a per-box value)."""
-    h = hashlib.sha256(repr(signature()).encode())
-    for name, it in _items(la0, la1, lo0, lo1):
+    h = hashlib.sha256(repr(signature(md)).encode())
+    for name, it in _items(la0, la1, lo0, lo1, md=md, on_missing=on_missing, kind=kind):
         la, lo = _arrays(it[4])
         h.update(name.encode() + b"\0")
         h.update(la.tobytes() + b"|" + lo.tobytes() + b";")

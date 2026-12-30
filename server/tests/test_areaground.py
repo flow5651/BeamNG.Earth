@@ -29,6 +29,75 @@ def enu_ring(x0, y0, x1, y1):
     return [[float(lo), float(la)] for la, lo in zip(lat, lon)]
 
 
+class _FakeLand:
+    """land_use Features stand-in: neutral area_type + lon/lat rings."""
+    def __init__(self, rows):
+        self.attrs = {"area_type": np.array([at for at, _ in rows], dtype=object)}
+        self._rings = [np.asarray(ring, np.float64) for _, ring in rows]
+
+    def __len__(self):
+        return len(self._rings)
+
+    def parts(self, i):
+        return [[self._rings[i]]]
+
+
+class _FakeMD:
+    """MapData stand-in: one land_use layer for every cell (or none when ready is false)."""
+    def __init__(self, rows=None, ready=True):
+        self.feats = _FakeLand(rows) if rows is not None else None
+        self.ready = ready
+        self.asked = []
+
+    def has(self, key, layer):
+        self.asked.append((key, layer))
+        return self.ready
+
+    def cell(self, key, layers=(), kind="demand"):
+        md = self
+
+        class _Cell:
+            layers = {"land_use": md.feats}
+        return _Cell()
+
+
+# the streaming source reads map cells: the box must be a real place's (one/few z14 cells), not the whole globe
+BOX = (FRAME.lat0 - .002, FRAME.lat0 + .002, FRAME.lon0 - .002, FRAME.lon0 + .002)
+
+
+class AreaGroundStreamTest(unittest.TestCase):
+    def test_area_type_from_land_use_selects_the_same_groups(self):
+        md = _FakeMD([
+            ("green", enu_ring(0, 0, 2, 2)),
+            ("flowerbed", enu_ring(2, 0, 4, 2)),
+            ("paved", enu_ring(0, 2, 2, 4)),
+            ("square", enu_ring(2, 2, 4, 4)),
+            ("asphalt", enu_ring(4, 0, 6, 2)),
+            ("paved", enu_ring(4, 2, 6, 4)),          # (Immersive_park_polygon_pedestrian_stone)
+            ("beach", enu_ring(6, 0, 8, 2)),          # (left to the land cover)
+        ])
+        pads = areaground.pads(*BOX, md=md)
+        self.assertEqual((len(pads["grass"]), len(pads["pavers"]), len(pads["asphalt"])), (2, 3, 1))
+        self.assertTrue(all(layer == "land_use" for _, layer in md.asked))
+
+    def test_missing_land_use_cell_is_reported_not_fatal(self):
+        md = _FakeMD(ready=False)
+        missing = []
+        pads = areaground.pads(*BOX, md=md, on_missing=missing.append)
+        self.assertEqual(sum(len(v) for v in pads.values()), 0)
+        self.assertGreaterEqual(len(missing), 1)
+        self.assertTrue(all(layer == "land_use" for _, layer in md.asked))
+
+    def test_local_rings_from_streamed_areas_and_park_paving(self):
+        md = _FakeMD([("paved", enu_ring(8, 8, 16, 16)),
+                      ("flowerbed", enu_ring(0, 0, 16, 16))])
+        rings = areaground.local_rings(FRAME, *BOX, 8.0, 8.0, 16.0, md=md)
+        self.assertEqual([name for name, _ in rings], ["pavers"])
+        inside = rings[0][1]
+        self.assertEqual(sorted(map(tuple, inside)), [(0.0, 0.0), (0.0, 8.0), (8.0, 0.0), (8.0, 8.0)])
+        self.assertEqual(areaground.signature(md)[0], "stream")
+
+
 class AreaGroundTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -23,7 +23,12 @@ empty cell, every feature there owned by another one):
 A way's `highway` is the road's functional class, a sidewalk is `highway=footway` + `footway=sidewalk`, stairs
 `highway=steps`; oneway/width/name/layer/bridge/tunnel come with it. The way id is stable per feature
 (source:sourceId), so a feature crossing a tile edge is one feature in both tiles. The polygon layers are clipped
-to the cell (mapdata._build_yandex), so every cell owns its piece of an area that spans several of them.
+to the cell (mapdata._build_yandex), so every cell owns its piece of an area that spans several of them. Area ways
+carry the neutral `area_type` tag (the provider's area semantics), so the material group is chosen without the
+provider's sublayer names.
+
+Tagged nodes are kept too: a `prop`/`instance` node carries `3d_model`, `3d_rot` (radians), `3d_scale` and
+`3d_spin`, which Reader.points() turns into the point objects streamed to the road tiles (pointobjects.py).
 
 Where our server has no feature of a layer in a cell, mapdata._build falls back to Overture + OSM for that layer
 ("догружать по тайлам"): a gap in our stream (a rural cell, an upstream outage) never leaves the world empty.
@@ -56,14 +61,16 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "yandex-8"        # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "yandex-9"        # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
                             #    left half the houses missing in the viewer);
                             # 8: the server's .osm export is the full stream (no LOD): at cell zoom 14 its
                             #    merged tile had dropped every building (and other detail), so cells fell
-                            #    back to Overture))
+                            #    back to Overture);
+                            # 9: area_type on land use ways and 3d_model/3d_rot/3d_scale/3d_spin point nodes
+                            #    (the area material groups and point objects stream in the tiles))
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
@@ -109,20 +116,34 @@ def _num(v):
     return float(m.group()) if m else None
 
 
-def parse(body):
-    """(nodes {id: (lon, lat)}, ways [{"id", "tags", "refs"}]) of an OSM XML body, ways in id order (mapgeom wants
-    sorted ids; the server's ids are stable and negative)."""
+def _parse_all(body):
+    """(nodes {id: (lon, lat)}, ways [...], points [{"id", "lon", "lat", "tags"}]) of an OSM XML body, ways in id
+    order (mapgeom wants sorted ids; the server's ids are stable and negative). Only nodes carrying tags are kept
+    as points (the road/area vertices have none)."""
     root = ET.fromstring(body)
     nodes = {}
     ways = []
+    points = {}
     for el in root:
         if el.tag == "node":
-            nodes[int(el.get("id"))] = (float(el.get("lon")), float(el.get("lat")))
+            nid = int(el.get("id"))
+            lon, lat = float(el.get("lon")), float(el.get("lat"))
+            nodes[nid] = (lon, lat)
+            tags = {t.get("k"): t.get("v") for t in el.findall("tag")}
+            if tags:
+                points[nid] = {"id": nid, "lon": lon, "lat": lat, "tags": tags}
         elif el.tag == "way":
             tags = {t.get("k"): t.get("v") for t in el.findall("tag")}
             refs = [int(nd.get("ref")) for nd in el.findall("nd")]
             ways.append({"id": int(el.get("id")), "tags": tags, "refs": refs})
     ways.sort(key=lambda w: w["id"])
+    return nodes, ways, [points[k] for k in sorted(points)]
+
+
+def parse(body):
+    """(nodes {id: (lon, lat)}, ways [{"id", "tags", "refs"}]) of an OSM XML body, ways in id order (mapgeom wants
+    sorted ids; the server's ids are stable and negative)."""
+    nodes, ways, _points = _parse_all(body)
     return nodes, ways
 
 
@@ -238,7 +259,7 @@ _COLUMNS = {
         "bool": ("is_salt", "is_intermittent"),
     },
     "land_use": {
-        "text": ("subtype", "class", "name", "src_dataset", "src_record", "surface", "tags"),
+        "text": ("subtype", "class", "name", "src_dataset", "src_record", "surface", "area_type", "tags"),
         "float": ("level", "elevation"),
         "bool": (),
     },
@@ -393,6 +414,7 @@ def land_features(key, nodes, ways):
         rows.append((_fid(w["id"]), ring, {
             "subtype": sub, "class": cls, "name": t.get("name"),
             "src_dataset": "yandex", "src_record": str(w["id"]), "surface": t.get("surface"),
+            "area_type": t.get("area_type"),
             "level": _num(t.get("layer")), "elevation": _num(t.get("ele")), "tags": _tags_json(t),
         }))
     return _polygon_features("land_use", key, rows, clip=True)
@@ -430,6 +452,25 @@ def server_tiles(key):
     return [(z, key.x, y) for y in range(y_north, y_south + 1)]
 
 
+POINT_ZOOM = 1        # point objects are read one server zoom finer than the map-data cell
+
+
+def point_tiles(key):
+    """The server's tiles covering the mod cell key for its POINT OBJECTS: one zoom finer than the cell
+    (point_tiles(z15) of a z14 cell), because the 2GIS source tiles at the cell's own z14 carry only the low-zoom
+    sights — the street trees, benches and lamps live in the z15 source (the provider's SRC_Z = 15). The
+    provider's lon/x scheme matches the cell grid; the rows are ellipsoidal, so a cell spans up to 2 x 2 tiles."""
+    lon0, lat0, lon1, lat1 = key.bounds()
+    z = key.z + POINT_ZOOM
+    n = 1 << z
+    x0 = int(math.floor((lon0 + 180.0) / 360.0 * n))
+    x1 = int(math.floor((lon1 + 180.0) / 360.0 * n - 1e-9))
+    y_north = int(math.floor(_ell_y(lat1, z)))
+    y_south = int(math.floor(_ell_y(lat0, z)))
+    x0, x1 = max(0, min(n - 1, x0)), max(0, min(n - 1, max(x0, x1)))
+    return [(z, x, y) for x in range(x0, x1 + 1) for y in range(y_north, y_south + 1)]
+
+
 class Reader:
     """The server's tiles: one small OSM XML read a cell on demand, kept on disk per server tile and release, and
     parsed once in memory for every layer of that cell (roads, buildings, water, land use share the same tiles)."""
@@ -447,6 +488,21 @@ class Reader:
     def url(self, tile):
         z, x, y = tile
         return f"{self.base}/tile/{z}/{x}/{y}.osm"
+
+    def origin(self):
+        """The server's scheme://host[:port] (the /api/glb model route lives at the server's root, not under
+        the provider's base)."""
+        u = urlsplit(self.base)
+        return f"{u.scheme}://{u.netloc}" if u.scheme and u.netloc else ""
+
+    def model_url(self, model, plain=True):
+        """The server's GLB model URL for a provider model id (plain=1: decompressed from Draco, as the mod's
+        glTF reader needs it)."""
+        from urllib.parse import quote
+        root = self.origin()
+        if not root:
+            return None
+        return f"{root}/api/glb/{quote(str(model), safe='')}.glb" + ("?plain=1" if plain else "")
 
     def path(self, tile):
         z, x, y = tile
@@ -478,13 +534,14 @@ class Reader:
         return body
 
     def _parsed_tile(self, tile, kind):
-        """(nodes, ways) of one server tile, parsed once and kept in memory (the tile serves every layer, and the
-        neighbouring cells that share it). A bounded memo: a long drive does not hold every tile it passed."""
+        """(nodes, ways, points) of one server tile, parsed once and kept in memory (the tile serves every layer,
+        and the neighbouring cells that share it). A bounded memo: a long drive does not hold every tile it
+        passed."""
         with self._memo_lock:
             got = self._tile_memo.get(tile)
         if got is not None:
             return got
-        got = parse(self.body(tile, kind))
+        got = _parse_all(self.body(tile, kind))
         with self._memo_lock:
             if len(self._tile_memo) >= 128:
                 self._tile_memo.clear()
@@ -492,31 +549,64 @@ class Reader:
         return got
 
     def _parsed(self, key, kind):
-        """(nodes, ways) of the mod cell key: the server's tiles over it, their nodes merged and their ways kept once
-        by id (a feature crossing a tile edge is in both tiles)."""
+        """(nodes, ways, points) of the mod cell key: the server's tiles over it, their nodes merged and their ways
+        and tagged nodes kept once by id (a feature crossing a tile edge is in both tiles)."""
         with self._memo_lock:
             got = self._cell_memo.get(key)
         if got is not None:
             return got
-        nodes, ways = {}, {}
+        nodes, ways, points = {}, {}, {}
         for tile in server_tiles(key):
-            n, ws = self._parsed_tile(tile, kind)
+            n, ws, pts = self._parsed_tile(tile, kind)
             nodes.update(n)
             for w in ws:
                 ways[w["id"]] = w
-        got = (nodes, sorted(ways.values(), key=lambda w: w["id"]))
+            for p in pts:
+                points[p["id"]] = p
+        got = (nodes, sorted(ways.values(), key=lambda w: w["id"]),
+               [points[k] for k in sorted(points)])
         with self._memo_lock:
             if len(self._cell_memo) >= 128:
                 self._cell_memo.clear()
             self._cell_memo[key] = got
         return got
 
+    def points(self, key, kind="demand"):
+        """The cell's tagged point objects (prop/instance nodes with 3d_model) as
+        [{"lon", "lat", "sublayer", "model", "rot", "scale", "spin"}]. The neutral tags of convert/osm.mjs:
+        source:layer -> sublayer, 3d_model/3d_rot/3d_scale/3d_spin. Read from point_tiles(key) (one zoom finer
+        than the cell: the 2GIS z15 source is where the street props are), deduped by node id across tiles."""
+        pts_by_id = {}
+        for tile in point_tiles(key):
+            _n, _w, pts = self._parsed_tile(tile, kind)
+            for p in pts:
+                pts_by_id[p["id"]] = p
+        out = []
+        for p in [pts_by_id[k] for k in sorted(pts_by_id)]:
+            t = p["tags"]
+            model = str(t.get("3d_model") or "").strip()
+            if not model:
+                continue
+            rot = _num(t.get("3d_rot"))
+            scale = _num(t.get("3d_scale"))
+            if scale is None or scale <= 0.0:
+                scale = 1.0
+            out.append({
+                "lon": p["lon"], "lat": p["lat"],
+                "sublayer": str(t.get("source:layer") or t.get("sublayer") or ""),
+                "model": model,
+                "rot": 0.0 if rot is None else float(rot),
+                "scale": float(scale),
+                "spin": str(t.get("3d_spin") or "").strip().lower() in ("yes", "1", "true"),
+            })
+        return out
+
     def query(self, key, layer="roads", kind="demand"):
         """The cell's Features of one layer (mapdata._build_yandex)."""
         builder = _BUILDERS.get(layer)
         if builder is None:
             raise ValueError(f"yandexosm: no layer {layer!r}")
-        nodes, ways = self._parsed(key, kind)
+        nodes, ways, _points = self._parsed(key, kind)
         return builder(key, nodes, ways)
 
 

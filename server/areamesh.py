@@ -147,17 +147,19 @@ def write(out_dir, areas_name, ground_name, rings, qgrid, z_base, max_height, sq
     return areas_name, ground_name
 
 
-def export(out_dir, aid, cx, cy, frame, keep, size, z_base, max_height, square=heightmap.SQUARE):
+def export(out_dir, aid, cx, cy, frame, keep, size, z_base, max_height, square=heightmap.SQUARE, md=None):
     """The block's paved areas as (areas_name, ground_name) written into out_dir, or (None, None) when it
     has no paved area. `keep` is heightmap.generate's grids (lat, lon, qgrid), cx/cy the block's centre in
-    `frame`'s ENU (m), size its edge in samples. Never raises: no areas rather than no ground."""
+    `frame`'s ENU (m), size its edge in samples. With `md`, the areas come from the map data's land_use
+    layer (yandexosm tiles); without it, the legacy static dataset. Never raises: no areas rather than no
+    ground."""
     half = size * square / 2
     try:
         la = np.asarray(keep["lat"], np.float64)
         lo = np.asarray(keep["lon"], np.float64)
         rings = areaground.local_rings(frame, float(la.min()), float(la.max()),
                                        float(lo.min()), float(lo.max()),
-                                       cx - half, cy - half, size * square)
+                                       cx - half, cy - half, size * square, md=md)
     except Exception as e:
         log.debug("2GIS areas: %s: %s", type(e).__name__, e)
         return None, None

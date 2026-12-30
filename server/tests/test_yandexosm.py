@@ -27,8 +27,11 @@ def _way(wid, tags, refs):
     return f'<way id="{wid}">{nd}{tag}</way>'
 
 
-def _xml(ways, nodes):
+def _xml(ways, nodes, tagged=()):
     nd = "".join(f'<node id="{i}" lat="{lat}" lon="{lon}"/>' for i, (lon, lat) in nodes.items())
+    for nid, lon, lat, tags in tagged:
+        tg = "".join(f'<tag k="{k}" v="{v}"/>' for k, v in tags.items())
+        nd += f'\n<node id="{nid}" lat="{lat}" lon="{lon}">{tg}</node>'
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="test">\n'
             + nd + "\n" + "".join(ways) + "\n</osm>\n")
 
@@ -53,11 +56,15 @@ BODY = _xml([
     # the polygon layers
     _way(-10, {"building": "yes", "height": "9"}, [10, 11, 12, 13, 10]),
     _way(-20, {"natural": "water", "water": "river"}, [10, 11, 12, 13, 10]),
-    _way(-30, {"leisure": "park"}, [10, 11, 12, 13, 10]),
+    _way(-30, {"leisure": "park", "area_type": "flowerbed"}, [10, 11, 12, 13, 10]),
     _way(-31, {"place": "square", "surface": "paving_stones"}, [10, 11, 12, 13, 10]),
     _way(-32, {"amenity": "parking"}, [10, 11, 12, 13, 10]),
     _way(-40, {"barrier": "fence"}, [10, 11]),      # not this source's: left out
-], ALL_NODES).encode("utf-8")
+], ALL_NODES, tagged=[
+    (100, 53.005, 56.005, {"source": "2gis", "source:layer": "Model_tree_shrubs_point",
+                           "3d_model": "summer_bush", "3d_rot": "1.5", "3d_scale": "0.28",
+                           "3d_spin": "yes"}),
+]).encode("utf-8")
 
 KEY = mapcells.CellKey(14, 9000, 5000)
 AREA_KEY = mapcells.cell_of(56.0, 53.0)
@@ -159,6 +166,30 @@ class AreaTest(unittest.TestCase):
         self.assertEqual(len(f), 3)
         got = [(str(f.attrs["class"][i]), str(f.attrs["subtype"][i])) for i in range(len(f))]
         self.assertEqual(got, [("park", "land_use"), ("pedestrian", "pedestrian"), ("parking", "parking")])
+        self.assertEqual(str(f.attrs["area_type"][0]), "flowerbed")
+        self.assertEqual(str(f.attrs["area_type"][1]), "")
+
+    def test_tagged_nodes_are_point_objects(self):
+        self.assertEqual(len(yr._parse_all(BODY)[2]), 1)
+        with tempfile.TemporaryDirectory() as d:
+            fetcher = FakeFetcher(BODY)
+            r = yr.Reader(d, fetcher, "http://127.0.0.1:8787/api/default")
+            pts = r.points(AREA_KEY)
+            self.assertEqual(len(pts), 1)
+            p = pts[0]
+            self.assertEqual((p["model"], p["sublayer"], p["spin"]), ("summer_bush", "Model_tree_shrubs_point", True))
+            self.assertAlmostEqual(p["lon"], 53.005)
+            self.assertAlmostEqual(p["lat"], 56.005)
+            self.assertAlmostEqual(p["rot"], 1.5)
+            self.assertAlmostEqual(p["scale"], 0.28)
+            self.assertEqual(len(r.points(AREA_KEY)), 1)        # cached, not duplicated across server tiles
+            # points are read one zoom finer than the cell (2GIS z15 has the street props; z14 only the sights)
+            ptiles = yr.point_tiles(AREA_KEY)
+            self.assertTrue(ptiles and all(t[0] == AREA_KEY.z + yr.POINT_ZOOM for t in ptiles))
+            self.assertTrue(fetcher.calls and all(f"/tile/{AREA_KEY.z + yr.POINT_ZOOM}/" in u
+                                                  for u, _ in fetcher.calls))
+            self.assertEqual(r.model_url("summer_bush"),
+                             "http://127.0.0.1:8787/api/glb/summer_bush.glb?plain=1")
 
     def test_fences_are_not_this_source(self):
         self.assertEqual(yr._layer_of({"barrier": "fence"}), None)

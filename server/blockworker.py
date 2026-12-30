@@ -1242,7 +1242,7 @@ def _build(aid, lat, lon, hm_zoom, q, cx, cy, size, out_dir, name, ter_name=None
         info["seatComplete"] = False
     if _s.surface is not None:
         info["areas"], info["ground"] = areamesh.export(out_dir, aid, cx, cy, frame, keep, size,
-                                                       info["zBase"], info["maxHeight"])
+                                                       info["zBase"], info["maxHeight"], md=_s.md)
     info["started"], info["finished"] = started, time.time()
     return info
 
@@ -1722,7 +1722,7 @@ def _roads_tile_cached(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks,
                     *_surf_tags(geodesy.EnuFrame(lat, lon), *roadsmod_tile_bbox(tx, ty)),
                     _nyc_key(geodesy.EnuFrame(lat, lon), roadsmod_tile_bbox(tx, ty)) if buildings else None,
                     ("rules", _ground_rules()),      # (the ground the buildings' floors and the baked models stand on)
-                    *pointobjects.key(),            # (the point objects' tiles: when the dataset changes)
+                    *_point_key(),                  # (the point objects' tiles: when the dataset changes)
                     bool(de_junctions), *de,        # (the German junction parts last)
                     *hdroads.key())                 # (BNE_HD_ROADS: an HD model's tiles are invalidated when it changes)
     wh = _where_enu(lat, lon, *roadsmod_tile_bbox(tx, ty),
@@ -2212,7 +2212,7 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
             # groups; the provider's vocabulary never reaches the mod: pointobjects)
             try:
                 import pointobjects
-                orows = pointobjects.tile_rows(frame, tx, ty, elev)
+                orows = pointobjects.tile_rows(frame, tx, ty, elev, md=_s.md)
                 if orows:
                     props.extend(orows)
             except Exception as ex:
@@ -2625,7 +2625,7 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
         # the provider's model id never reaches the mod - pointobjects)
         try:
             import pointobjects
-            _ore = pointobjects.tile_entries(frame, tx, ty, elev, out_dir, vfs_dir)
+            _ore = pointobjects.tile_entries(frame, tx, ty, elev, out_dir, vfs_dir, md=_s.md)
             if _ore:
                 _entries = (_entries or []) + _ore
         except Exception as ex:
@@ -2925,6 +2925,15 @@ def _geo_lat(key):
     return float(geotiles.geobox(gx, gy, z).frame.lat0)
 
 
+def _point_key(md=None):
+    """pointobjects.key for the current process's map data (the worker's or the server's own)."""
+    import pointobjects
+    if md is None:
+        st = _st()
+        md = getattr(st, "md", None) if st is not None else None
+    return pointobjects.key(md)
+
+
 def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried, lamp_region, country, md=None, pole_profile=None,
                      models_dir=None, de_junctions=False, towns_on=False, wear=None, rules=None, cache_dir=None):
     """The revisit key of a geotile's content (md: the map data's versions, when not this worker's: the server's own
@@ -2960,7 +2969,7 @@ def _geo_content_key(key, zoom, buildings, left_hand, mph, gas_stations, buried,
                        # (the ground rules: rules, the server's own when it asks, earthd.Server.geo_content_key)
                        ("rules", _ground_rules() if rules is None else rules),
                        _nyc_key(tile.frame, tile.box, cache_dir) if buildings else None,
-                       *pointobjects.key(),         # (the vector provider's point objects: dataset and its models)
+                       *_point_key(),               # (the vector provider's point objects: dataset and its models)
                        *deck_key, bool(de_junctions), *de,     # (the German junction parts last)
                        *hdroads.key())              # (BNE_HD_ROADS: an HD model's content is invalidated when it changes)
 

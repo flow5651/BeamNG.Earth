@@ -1,13 +1,14 @@
 // The research overlay: our own world from the Python scene backend (twin/scene, scene.cell/1.0)
-// at the data server: HD roads (2GIS + Yandex, intersections, measured widths, parking), road
-// signs and traffic lights, trees by our tree areas, street props, plus our built GLB houses.
+// at the data server: road signs and traffic lights, trees by our tree areas, street props,
+// rivers/water, plus our built GLB houses. Roads and area surfaces are NOT taken from the scene
+// backend: they stream from the map server through earthd's own tile layers.
 // The viewer generates nothing: it decodes the finished scene.bin buffers and GLB models from
 // the research server (http://127.0.0.1:8787 by default, ?research= or window.BNGE_RESEARCH_SERVER)
 // and drapes them onto earthd's ground in the current anchor's world.
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
-import { accessor, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer } from './research-scene.js'
+import { accessor, cellKey, cellOf, dedupeBuiltModels } from './research-scene.js'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8787'
 const CELL_Z = 16            // z16 cells already carry signs (sidecar from z>=16), HD roads, trees and props
@@ -21,22 +22,18 @@ const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching t
 
 // Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
 const LIFT = {
-  hd_roads: 0.16,
-  markings: 1.00,            // painted lines stay above the draped ground/HD surface
-  roads: 0.16,               // fallback when a cell has no hd_roads mesh
-  ground: 0.07,
   signs: 0.04,
   fences: 0.06,
   power: 0.06,
   stairs: 0.06,
   props: 0.06,
 }
+const WATER_LIFT = 0.07
 
-// Flat 2GIS-style vector surfaces (asphalt, paving, parks, parking, water, roads, markings)
-// are drawn unlit with their palette colours exactly as given, like the 2GIS map, instead of
-// being washed out by the scene sun/hemisphere lights. Buildings, signs and GLB props keep
-// their lit materials.
-const SURFACE_MATERIAL_RE = /^mat_(?:ground|park|parking|asphalt|paving|playground|embankment|water|marking|road|road_hd)$/
+// The scene backend's water surface is drawn unlit with its palette colour exactly as given,
+// like the 2GIS map, instead of being washed out by the scene sun/hemisphere lights. Buildings,
+// signs and GLB props keep their lit materials. (Roads/areas are earthd's own tile layers.)
+const SURFACE_MATERIAL_RE = /^mat_water$/
 
 function isSurfaceMaterial(id) {
   return SURFACE_MATERIAL_RE.test(String(id || ''))
@@ -46,13 +43,10 @@ function srgbToLinear(v) {
   return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
 }
 
-// scene.cell layer -> overlay group. Raw `roads`/`buildings` are not drawn: HD roads carry
-// their own widths, and earthd draws the base buildings itself. `markings` are the painted
-// lines of the 2GIS immersive layer (parking bays, lane lines) and belong to the roads group.
+// scene.cell layer -> overlay group. Roads, HD roads, markings and non-water ground are not
+// drawn: ordinary roads and 2GIS area surfaces stream from the map server through earthd's
+// tile layers. Only the scene's water surface is kept (mat_water -> water group).
 const LAYER_GROUP = {
-  hd_roads: 'roads',
-  markings: 'roads',
-  ground: 'ground',
   signs: 'signs',
   fences: 'props',
   power: 'props',
@@ -97,14 +91,12 @@ export class Research {
 
     this.group = new THREE.Group()
     this.group.name = 'research'
-    this.roads = new THREE.Group()
-    this.ground = new THREE.Group()
     this.water = new THREE.Group()
     this.signs = new THREE.Group()
     this.props = new THREE.Group()
     this.buildings = new THREE.Group()
     const groups = [
-      ['roads', this.roads], ['ground', this.ground], ['water', this.water], ['signs', this.signs],
+      ['water', this.water], ['signs', this.signs],
       ['props', this.props], ['buildings', this.buildings],
     ]
     for (const [name, g] of groups) {
@@ -352,16 +344,13 @@ export class Research {
       for (const m of cellMats) m.dispose()
     }
 
-    const roadFallback = roadFallbackLayer(manifest)
     for (const meshDef of manifest.meshes || []) {
       const def = definitions.get(meshDef.material) || { id: meshDef.material }
-      let groupName = meshDef.layer === 'roads'
-        ? (roadFallback === 'roads' ? 'roads' : undefined)
+      // Only the scene's water surface is drawn from the ground layer; roads, HD roads,
+      // markings and the ground fills stream from the map server through earthd's tiles.
+      const groupName = meshDef.layer === 'ground' && def.id === 'mat_water'
+        ? 'water'
         : LAYER_GROUP[meshDef.layer]
-      // Water is its own switch: it stays on when the ground and parking overlay is hidden,
-      // and the ground layer's pastel fills never draw over the rivers (mat_water is the
-      // provider-neutral surface material of the scene backend).
-      if (groupName === 'ground' && def.id === 'mat_water') groupName = 'water'
       if (!groupName) continue
       const target = this[groupName]
       let mat = materialsByDef.get(def.id)
@@ -370,7 +359,7 @@ export class Research {
         materialsByDef.set(def.id, mat)
         cellMats.push(mat)
       }
-      const lift = LIFT[meshDef.layer] ?? 0.1
+      const lift = groupName === 'water' ? WATER_LIFT : (LIFT[meshDef.layer] ?? 0.1)
       for (const prim of meshDef.primitives || []) {
         const refPos = prim.attributes?.position
         if (!refPos) continue

@@ -190,7 +190,7 @@ test('buildCell: вершины сцены драпируются на рель�
     }],
     meshes: [{
       id: 'm0',
-      layer: 'hd_roads',
+      layer: 'signs',
       material: 'mat-hd',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
@@ -201,10 +201,10 @@ test('buildCell: вершины сцены драпируются на рель�
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
   assert.equal(cell.active, true)
-  assert.equal(research.roads.children.length, 1)
-  assert.equal(research.ground.children.length, 0)
-  const mesh = research.roads.children[0]
-  assert.match(mesh.name, /research hd_roads m0/)
+  assert.equal(research.signs.children.length, 1)
+  assert.equal(research.water.children.length, 0)
+  const mesh = research.signs.children[0]
+  assert.match(mesh.name, /research signs m0/)
   const got = Array.from(mesh.geometry.attributes.position.array)
   for (let i = 0; i < 3; i++) {
     const lx = positions[3 * i]
@@ -214,7 +214,7 @@ test('buildCell: вершины сцены драпируются на рель�
     const wy = oy + ly
     assert.ok(Math.abs(got[3 * i] - wx) < 1e-4)
     assert.ok(Math.abs(got[3 * i + 1] - wy) < 1e-4)
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.16)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.04)) < 1e-4)
   }
   const mat = mesh.material
   assert.equal(mat.alphaTest, 0.4)
@@ -226,43 +226,43 @@ test('buildCell: вершины сцены драпируются на рель�
   assert.equal(mat.name, 'mat-hd')
 })
 
-test('buildCell: без hd_roads рисуется плоский слой roads, с hd_roads — нет', async () => {
+test('buildCell: roads, HD roads, markings and non-water ground from the scene are skipped', async () => {
   const world = makeWorld()
   const origin = [LON0, LAT0]
   const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
-  const base = {
-    contract: 'scene.cell/1.0',
-    origin,
-    materials: [{ id: 'mat', baseColorFactor: [1, 1, 1] }],
-  }
-  const mesh = (id, layer) => ({
-    id, layer, material: 'mat',
-    primitives: [{ attributes: { position: posRef(3) } }],
-  })
-
-  const r1 = new Research(world, makeRoot())
-  const cell1 = {
+  const research = new Research(world, makeRoot())
+  assert.equal(research.roads, undefined, 'no scene roads/HD-roads group')
+  assert.equal(research.ground, undefined, 'no scene ground-surface group')
+  const cell = {
     key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
-    manifest: { ...base, meshes: [mesh('raw-roads', 'roads'), mesh('g', 'ground')] },
+    manifest: {
+      contract: 'scene.cell/1.0',
+      origin,
+      materials: [{ id: 'mat' }, { id: 'mat_asphalt' }, { id: 'mat_water' }],
+      meshes: [
+        { id: 'raw-roads', layer: 'roads', material: 'mat', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'hd', layer: 'hd_roads', material: 'mat', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'marks', layer: 'markings', material: 'mat', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'g-asphalt', layer: 'ground', material: 'mat_asphalt', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'g-water', layer: 'ground', material: 'mat_water', primitives: [{ attributes: { position: posRef(3) } }] },
+      ],
+    },
     buffer: buf,
   }
-  assert.equal(r1.buildCell(world.anchor, cell1), true)
-  assert.equal(r1.roads.children.length, 1)
-  assert.match(r1.roads.children[0].name, /research roads raw-roads/)
-  assert.equal(r1.ground.children.length, 1)
-
-  const r2 = new Research(world, makeRoot())
-  const cell2 = {
-    key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
-    manifest: { ...base, meshes: [mesh('hd', 'hd_roads'), mesh('raw-roads', 'roads')] },
-    buffer: buf,
-  }
-  assert.equal(r2.buildCell(world.anchor, cell2), true)
-  assert.equal(r2.roads.children.length, 1)
-  assert.match(r2.roads.children[0].name, /research hd_roads hd/)
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  assert.equal(research.signs.children.length, 0)
+  assert.equal(research.props.children.length, 0)
+  assert.equal(research.water.children.length, 1)
+  const water = research.water.children[0]
+  assert.match(water.name, /research ground g-water/)
+  assert.equal(water.material.isBasic, true)
+  assert.equal(water.material.toneMapped, false)
+  const got = Array.from(water.geometry.attributes.position.array)
+  const [ox, oy] = world.anchor.geodeticToWorld(LAT0, LON0, 0)
+  assert.ok(Math.abs(got[2] - (world.heightAt(ox, oy) + 0.07)) < 1e-4)
 })
 
-test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette material', async () => {
+test('buildCell: kept layers (signs) use lit materials; scene water uses unlit palette colour', async () => {
   const world = makeWorld()
   const research = new Research(world, makeRoot())
   const origin = [LON0, LAT0]
@@ -272,26 +272,20 @@ test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette ma
     manifest: {
       contract: 'scene.cell/1.0',
       origin,
-      materials: [{ id: 'mat_marking' }, { id: 'mat_asphalt' }, { id: 'mat_sign_frame' }],
+      materials: [{ id: 'mat_sign_frame' }, { id: 'mat_water' }],
       meshes: [
-        { id: 'm-mark', layer: 'markings', material: 'mat_marking', primitives: [{ attributes: { position: posRef(3) } }] },
-        { id: 'm-ground', layer: 'ground', material: 'mat_asphalt', primitives: [{ attributes: { position: posRef(3) } }] },
         { id: 'm-sign', layer: 'signs', material: 'mat_sign_frame', primitives: [{ attributes: { position: posRef(3) } }] },
+        { id: 'm-water', layer: 'ground', material: 'mat_water', primitives: [{ attributes: { position: posRef(3) } }] },
       ],
     },
     buffer: buf,
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
-  assert.equal(research.roads.children.length, 1)
-  const marking = research.roads.children[0]
-  assert.match(marking.name, /research markings m-mark/)
-  assert.equal(marking.material.isBasic, true)
-  assert.equal(marking.material.toneMapped, false)
-  const ground = research.ground.children[0]
-  assert.equal(ground.material.isBasic, true)
-  assert.equal(ground.material.toneMapped, false)
   const sign = research.signs.children[0]
   assert.equal(sign.material.isStandard, true)
+  assert.equal(research.water.children.length, 1)
+  assert.equal(research.water.children[0].material.isBasic, true)
+  assert.equal(research.water.children[0].material.toneMapped, false)
 })
 
 test('redrape: new terrain heights move built meshes and instances without refetching', async () => {
@@ -306,7 +300,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
     origin,
     materials: [{ id: 'mat-hd', roughness: 0.7 }],
     meshes: [{
-      id: 'm0', layer: 'hd_roads', material: 'mat-hd',
+      id: 'm0', layer: 'signs', material: 'mat-hd',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
   }
@@ -316,7 +310,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   }
   assert.equal(research.buildCell(world.anchor, cell), true)
   research.cells.set(cell.key, cell)
-  const mesh = research.roads.children[0]
+  const mesh = research.signs.children[0]
   const holder = {
     position: { x: 5, y: 6, z: 0 },
     userData: { researchDrape: { x: 5, y: 6, zOff: 0.06 } },
@@ -326,7 +320,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   base = 25
   research.redrape()
 
-  assert.equal(research.roads.children[0], mesh)
+  assert.equal(research.signs.children[0], mesh)
   assert.equal(cell.active, true)
   assert.equal(cell.status, 'ready')
   assert.ok(cell.buffer)
@@ -335,7 +329,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   for (let i = 0; i < 3; i++) {
     const wx = ox + positions[3 * i]
     const wy = oy + positions[3 * i + 1]
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.16)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.04)) < 1e-4)
   }
   assert.ok(Math.abs(holder.position.z - (world.heightAt(5, 6) + 0.06)) < 1e-4)
   assert.equal(mesh.geometry.attributes.position.needsUpdate, true)
@@ -359,9 +353,9 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   const manifest = {
     contract: 'scene.cell/1.0',
     origin,
-    materials: [{ id: 'mat-ground', roughness: 0.9 }],
+    materials: [{ id: 'mat-sign', roughness: 0.9 }],
     meshes: [{
-      id: 'm0', layer: 'ground', material: 'mat-ground',
+      id: 'm0', layer: 'signs', material: 'mat-sign',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
   }
@@ -382,7 +376,7 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   research.builtFor = world.anchor
   research.centerKey = centerKey
   research.dirty = true
-  const mesh = research.ground.children[0]
+  const mesh = research.signs.children[0]
 
   base = 30
   research.update()
@@ -392,6 +386,6 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   assert.equal(cell.status, 'ready')
   assert.ok(cell.buffer)
   assert.equal(cell.active, true)
-  assert.equal(research.ground.children[0], mesh)
+  assert.equal(research.signs.children[0], mesh)
   assert.ok(mesh.geometry.attributes.position.array[2] > 29)
 })

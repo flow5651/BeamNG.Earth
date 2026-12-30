@@ -73,6 +73,7 @@ class PointObjectsTest(unittest.TestCase):
         pointobjects._xy.update(d=None, lat0=None, lon0=None, x=None, y=None)
         pointobjects._sxy.update(d=None, lat0=None, lon0=None, x=None, y=None)
         pointobjects._baked.clear()
+        pointobjects._model_fail.clear()
 
     def tearDown(self):
         for key, old in ((pointobjects.ENV, self.old), (pointobjects.MODELS_ENV, self.old_models)):
@@ -84,6 +85,7 @@ class PointObjectsTest(unittest.TestCase):
         pointobjects._xy.update(d=None, lat0=None, lon0=None, x=None, y=None)
         pointobjects._sxy.update(d=None, lat0=None, lon0=None, x=None, y=None)
         pointobjects._baked.clear()
+        pointobjects._model_fail.clear()
 
     def load(self, features, meta=None):
         p = os.path.join(self.tmp.name, "objects.geojson")
@@ -249,6 +251,146 @@ class PointObjectsTest(unittest.TestCase):
         self.assertEqual(pointobjects.tile_rows(frame, 0, 0, lambda a, b: np.zeros(np.shape(a))), [])
         self.assertEqual(pointobjects.tile_entries(frame, 0, 0, lambda a, b: np.zeros(np.shape(a)),
                                                   self.tmp.name, "/x"), [])
+
+
+class _FakeResp:
+    def __init__(self, body):
+        self.body = body
+
+
+class _FakeFetcher:
+    """Map server stand-in: records GETs and answers with a plain GLB (or raises when asked to fail)."""
+
+    def __init__(self, body=None, fail=False):
+        self.body, self.fail = body, fail
+        self.calls = []
+
+    def get(self, url, kind="demand"):
+        self.calls.append((url, kind))
+        if self.fail:
+            raise RuntimeError("map server down")
+        return _FakeResp(self.body)
+
+
+class _FakeYX:
+    def __init__(self, points, raw_dir, fetcher):
+        self._points, self.raw_dir, self.fetcher = points, raw_dir, fetcher
+
+    def points(self, key, kind="demand"):
+        return list(self._points)
+
+    def model_url(self, model, plain=True):
+        return f"http://map.local/api/glb/{model}.glb" + ("?plain=1" if plain else "")
+
+
+class _FakeMD:
+    def __init__(self, points, raw_dir, fetcher):
+        self.raw_dir = raw_dir
+        self.yandexosm = _FakeYX(points, raw_dir, fetcher)
+
+
+def pt(sublayer, lon, lat, model="", rot=0.0, scale=None):
+    """A streamed point record as yandexosm.Reader.points() returns it."""
+    return {"lon": lon, "lat": lat, "sublayer": sublayer, "model": model,
+            "rot": rot, "scale": scale, "spin": 0}
+
+
+class PointObjectsStreamTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old = os.environ.get(pointobjects.ENV)
+        self.old_models = os.environ.get(pointobjects.MODELS_ENV)
+        pointobjects._xy.update(d=None, lat0=None, lon0=None, x=None, y=None)
+        pointobjects._sxy.update(d=None, lat0=None, lon0=None, x=None, y=None)
+        pointobjects._baked.clear()
+        pointobjects._model_fail.clear()
+        # (no legacy dataset in reach: the streaming path must not fall back to the repo's file)
+        os.environ[pointobjects.ENV] = os.path.join(self.tmp.name, "missing.geojson")
+        pointobjects._cache.update(path=None, mtime=None, data=None)
+
+    def tearDown(self):
+        for key, old in ((pointobjects.ENV, self.old), (pointobjects.MODELS_ENV, self.old_models)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        pointobjects._xy.update(d=None, lat0=None, lon0=None, x=None, y=None)
+        pointobjects._sxy.update(d=None, lat0=None, lon0=None, x=None, y=None)
+        pointobjects._baked.clear()
+        pointobjects._model_fail.clear()
+
+    def session(self):
+        user = os.path.join(self.tmp.name, "user")
+        out = os.path.join(user, "temp", "beamngEarth", "sid")
+        os.makedirs(out, exist_ok=True)
+        return user, out, "/temp/beamngEarth/sid"
+
+    def test_stream_rows_fall_back_to_stock_groups_without_models(self):
+        frame = geodesy.EnuFrame(LAT, LON)
+        la, lo = LAT + 0.00002, LON + 0.00002
+        points = [pt("Model_tree_pine_point", lo, la, model="summer_pine", rot=0.0),
+                  pt("Bench_sans_back_Point3D", lo + 0.0001, la, rot=1.5)]
+        md = _FakeMD(points, self.tmp.name, _FakeFetcher(fail=True))
+
+        def elev(a, b):
+            return np.full(np.shape(a), FLAT_M)
+
+        rows = pointobjects.tile_rows(frame, 0, 0, elev, md=md)
+        by_group = {r[0]: r for r in rows}
+        self.assertEqual(sorted(by_group), ["bench", "conifer"])
+        self.assertEqual(by_group["conifer"][6], 12.0)
+        self.assertAlmostEqual(by_group["bench"][4], 1.5 * 180.0 / np.pi, delta=0.2)
+        self.assertEqual(pointobjects.tile_rows(frame, 40, 40, elev, md=md), [])
+        self.assertEqual(pointobjects.key(md)[:3], ("pointobjects-stream", pointobjects.VERSION, "yandex-9"))
+
+    def test_stream_sight_fetches_plain_glb_once_and_caches_it(self):
+        frame = geodesy.EnuFrame(LAT, LON)
+        la, lo = LAT + 0.00002, LON + 0.00002
+        fetcher = _FakeFetcher(body=triangle_glb())
+        points = [pt("Low_zoom_sight", lo, la, model="fountain2_a", rot=np.pi / 2, scale=1.5)]
+        md = _FakeMD(points, self.tmp.name, fetcher)
+
+        def elev(a, b):
+            return np.full(np.shape(a), FLAT_M)
+
+        d = pointobjects.stream_data(md, frame, 0, 0)
+        self.assertEqual(d["sight_model"], ["fountain2_a"])
+        self.assertAlmostEqual(float(d["sight_yaw"][0]), 90.0, delta=0.1)
+        self.assertAlmostEqual(float(d["sight_scale"][0]), 1.5, delta=1e-6)
+        self.assertEqual(len(d["lon"]), 0, "a baked-model sight adds no stock row")
+        self.assertEqual(len(fetcher.calls), 1)
+        self.assertTrue(fetcher.calls[0][0].endswith("/api/glb/fountain2_a.glb?plain=1"))
+        mp = pointobjects._stream_model_path(md, "fountain2_a")
+        self.assertTrue(os.path.isfile(mp))
+        # a second tile (or a rotated frame) reuses the cached file: no new request
+        pointobjects.stream_data(md, frame, 0, 0)
+        self.assertEqual(len(fetcher.calls), 1)
+        key1 = pointobjects.key(md)
+        self.assertIn(("fountain2_a.glb", os.path.getsize(mp), int(os.stat(mp).st_mtime)),
+                      key1[3])
+        # the sight bakes from the streamed model into a custom-model entry
+        user, out, vfs = self.session()
+        entries = pointobjects.tile_entries(frame, 0, 0, elev, out, vfs, md=md)
+        self.assertEqual(len(entries), 1)
+        self.assertIn("threedmr_pobj_fountain2_a_", entries[0]["shape"])
+        self.assertAlmostEqual(entries[0]["pos"][2], FLAT_M, delta=0.5)
+
+    def test_stream_bad_model_response_is_skipped_not_fatal(self):
+        frame = geodesy.EnuFrame(LAT, LON)
+        la, lo = LAT + 0.00002, LON + 0.00002
+        fetcher = _FakeFetcher(body=b"not a glb at all")
+        points = [pt("Low_zoom_sight", lo, la, model="fountain2_a"),
+                  pt("Model_tree_pine_point", lo + 0.0001, la, model="summer_pine")]
+        md = _FakeMD(points, self.tmp.name, fetcher)
+        d = pointobjects.stream_data(md, frame, 0, 0)
+        self.assertEqual(d["sight_model"], [])
+        self.assertEqual(d["groups"], ["conifer"])
+        self.assertFalse(os.path.exists(pointobjects._stream_model_path(md, "fountain2_a")))
+        # the failed model is in the cooldown: the next call does not hammer the server
+        n = len(fetcher.calls)
+        pointobjects.stream_data(md, frame, 0, 0)
+        self.assertEqual(len(fetcher.calls), n)
 
 
 if __name__ == "__main__":

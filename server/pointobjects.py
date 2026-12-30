@@ -28,21 +28,27 @@ mod's custom-model placer carry them too; stock rows go into the road tile's
 pipeline (furniture.off_buildings, parking clear-of, bridge stubs, the tile JSON's
 `props.items`/`props.groups`).
 
-The dataset is read once per process (path via `BNE_POINT_OBJECTS`; else a copy in
-`_data/2gis-objects.geojson`). Without the file the feature is simply off; a test run
-never depends on a sibling checkout.
+With map data (BNE_MAP_SERVER): the points come from the same streamed OSM
+tiles as roads/areas (yandexosm.Reader.points: the `3d_model`/`3d_rot`/
+`3d_scale` tags of the server's prop nodes); the provider's GLB is fetched from
+the map server's `/api/glb/<model>.glb?plain=1` (decompressed from Draco) and
+cached under the map-data cache. The static GeoJSON (`BNE_POINT_OBJECTS`,
+`_data/2gis-objects.geojson`) stays only as the legacy/test fallback when no
+map data / map server is configured.
 """
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
+import time
 
 import numpy as np
 
 log = logging.getLogger("earthd.pointobjects")
 
-VERSION = 3            # (bump when the mapping, the rows or the baked entries change: part of the revisit key)
+VERSION = 4            # (bump when the mapping, the rows or the baked entries change: part of the revisit key)
 ENV = "BNE_POINT_OBJECTS"
 MODELS_ENV = "BNE_POINT_MODELS"
 MODELS_SUFFIX = "-models"
@@ -230,11 +236,104 @@ def model_path(model):
     return os.path.join(models_dir(), name + ".glb")
 
 
-def key():
+def _stream_enabled(md):
+    """True when the map data has the streamed OSM tiles (the server's prop nodes)."""
+    return md is not None and getattr(md, "yandexosm", None) is not None
+
+
+def stream_models_dir(md):
+    """Where the streamed provider models are cached (under the map-data raw cache, kept across sessions)."""
+    raw = getattr(md, "raw_dir", None)
+    if not raw:
+        return models_dir()
+    return os.path.join(raw, "pointobjects-models")
+
+
+def _safe_model(model):
+    name = str(model or "")
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    return name
+
+
+def _stream_model_path(md, model):
+    name = _safe_model(model)
+    if not name or md is None:
+        return None
+    return os.path.join(stream_models_dir(md), name + ".glb")
+
+
+_model_lock = threading.Lock()
+_model_fail = {}            # model -> monotonic time before which a failed fetch is not retried
+_MODEL_FAIL_S = 60.0
+
+
+def _ensure_model(md, model):
+    """The cached plain GLB of a streamed provider model, fetched from the map server once if absent.
+    Returns the file path or None (no name / server down / not a GLB)."""
+    mp = _stream_model_path(md, model)
+    if not mp:
+        return None
+    try:
+        if os.path.isfile(mp) and os.path.getsize(mp) >= 12:
+            return mp
+    except OSError:
+        pass
+    name = os.path.basename(mp).rsplit(".glb", 1)[0]
+    now = time.monotonic()
+    with _model_lock:
+        if _model_fail.get(name, 0.0) > now:
+            return None
+    yx = getattr(md, "yandexosm", None)
+    url = yx.model_url(model) if yx is not None and hasattr(yx, "model_url") else None
+    fetcher = getattr(yx, "fetcher", None) if yx is not None else None
+    if not url or fetcher is None:
+        return None
+    try:
+        resp = fetcher.get(url, kind="demand")
+        body = bytes(resp.body)
+        if len(body) < 12 or body[:4] != b"glTF":
+            raise ValueError("not a GLB")
+        os.makedirs(os.path.dirname(mp), exist_ok=True)
+        tmp = f"{mp}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, mp)
+        with _model_lock:
+            _model_fail.pop(name, None)
+        return mp
+    except Exception as ex:
+        with _model_lock:
+            _model_fail[name] = time.monotonic() + _MODEL_FAIL_S
+        log.debug("point object model %s: %s", model, ex)
+        return None
+
+
+def key(md=None):
     """Revisit-cache signature: a road tile is rebuilt when the dataset or its models change.
 
+    With map data / the streamed tiles: the release and the cached streamed models' signature.
     No dataset: an empty part, so a map that never had point objects keeps its old keys
     (the feature is off, and must not invalidate the whole revisit cache)."""
+    if _stream_enabled(md):
+        try:
+            import yandexosm
+            rel = yandexosm.RELEASE
+        except Exception:
+            rel = None
+        parts = ["pointobjects-stream", VERSION, rel]
+        try:
+            folder = stream_models_dir(md)
+            sig = []
+            for name in sorted(os.listdir(folder)):
+                if not name.endswith(".glb"):
+                    continue
+                st = os.stat(os.path.join(folder, name))
+                sig.append((name, st.st_size, int(st.st_mtime)))
+            parts.append(tuple(sig))
+        except OSError:
+            parts.append(None)
+        return tuple(parts)
     p = _default_path()
     if not os.path.exists(p):
         return ()
@@ -344,12 +443,96 @@ def data():
     return out
 
 
-def tile_rows(frame, tx, ty, elev, data_=None):
+def _stream_points(md, frame, tx, ty, kind="demand"):
+    """The streamed point records of the map cells under the tile (the same OSM tiles the roads read)."""
+    import roads
+    out, seen = [], set()
+    for key_ in roads.cells_of_tile(frame, tx, ty):
+        try:
+            recs = md.yandexosm.points(key_, kind=kind)
+        except Exception as ex:
+            log.debug("point objects: cell %s: %s: %s", key_, type(ex).__name__, ex)
+            continue
+        for r in recs:
+            k = (round(float(r["lon"]), 7), round(float(r["lat"]), 7),
+                 r.get("model"), r.get("sublayer"))
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def stream_data(md, frame, tx, ty):
+    """The tile's point objects as the static data()'s arrays, from the streamed map cells (the same shape:
+    stock rows + custom sights whose model came from the map server). None when the tile has none."""
+    if not _stream_enabled(md):
+        return None
+    recs = _stream_points(md, frame, tx, ty)
+    if not recs:
+        return None
+    lon, lat, h, yaw, rank, gname = [], [], [], [], [], []
+    s_lon, s_lat, s_model, s_yaw, s_scale = [], [], [], [], []
+    for pr in recs:
+        lo, la = float(pr["lon"]), float(pr["lat"])
+        model = str(pr.get("model") or "").strip()
+        if model and _ensure_model(md, model):
+            sight = _sight_of(pr)
+            if sight is not None:
+                s_lon.append(lo)
+                s_lat.append(la)
+                s_model.append(sight[0])
+                s_yaw.append(sight[1])
+                s_scale.append(sight[2])
+                continue
+        hit = _group_for(pr.get("sublayer"), model)
+        if not hit:
+            continue
+        group, height = hit
+        rot = pr.get("rot")
+        rot = float(rot) if isinstance(rot, (int, float)) and np.isfinite(rot) else 0.0
+        y = rot * 180.0 / np.pi
+        if group in _SPIN_GROUPS:
+            y = _hash01(lo, la, 7) * 360.0
+        lon.append(lo)
+        lat.append(la)
+        h.append(float(height))
+        yaw.append(round(y, 1))
+        rank.append(round(_hash01(lo, la, 13), 4))
+        gname.append(group)
+    groups = sorted(set(gname))
+    gid = {g: i for i, g in enumerate(groups)}
+    return {
+        "lon": np.asarray(lon, np.float64),
+        "lat": np.asarray(lat, np.float64),
+        "height": np.asarray(h, np.float64),
+        "yaw": np.asarray(yaw, np.float64),
+        "rank": np.asarray(rank, np.float64),
+        "group": np.asarray([gid[g] for g in gname], np.int32),
+        "groups": groups,
+        "sight_lon": np.asarray(s_lon, np.float64),
+        "sight_lat": np.asarray(s_lat, np.float64),
+        "sight_model": s_model,
+        "sight_yaw": np.asarray(s_yaw, np.float64),
+        "sight_scale": np.asarray(s_scale, np.float64),
+        "_stream": True,
+    }
+
+
+def _data_for(md, frame, tx, ty):
+    """The tile's data: streamed map tiles with map data, else the legacy static dataset."""
+    if _stream_enabled(md):
+        return stream_data(md, frame, tx, ty)
+    return data()
+
+
+def tile_rows(frame, tx, ty, elev, data_=None, md=None):
     """The tile's objects as prop rows [group, x, y, z, yaw, scale, height, rank].
 
     frame: the tile's ENU frame (geodesy.EnuFrame); elev(lat, lon) the ground.
+    With md the objects stream from the map-data tiles; without it the legacy static dataset.
     Returns [] when the dataset has nothing here (or is off)."""
-    d = data_ if data_ is not None else data()
+    d = data_ if data_ is not None else _data_for(md, frame, tx, ty)
     if not d or not len(d["lon"]):
         return []
     import roads
@@ -483,17 +666,19 @@ def _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, glb_path, model, cid,
     return [{"shape": sec["shape"]} for sec in sections]
 
 
-def tile_entries(frame, tx, ty, elev, out_dir, vfs_dir):
+def tile_entries(frame, tx, ty, elev, out_dir, vfs_dir, data_=None, md=None):
     """The tile's custom-model sights as roads.write_tile's entries ([{shape, pos}]).
 
     frame: the tile's ENU frame; elev(lat, lon) the ground; out_dir: the session folder
     (its name gives the user dir and the cache root); vfs_dir: its game path. The .cdae goes
     into the persistent threedmr_cache beside the models' textures (and the viewer's material
     file), never swept with a session, so a later session finds the shape and skips the bake.
+    With md the sights stream from the map-data tiles (models fetched from the map server);
+    without it the legacy static dataset.
     Returns [] when there is nothing here, no models folder, or the model files are missing."""
     if not (out_dir and vfs_dir):
         return []
-    d = data()
+    d = data_ if data_ is not None else _data_for(md, frame, tx, ty)
     if not d or not len(d["sight_lon"]):
         return []
     import roads
@@ -509,9 +694,10 @@ def tile_entries(frame, tx, ty, elev, out_dir, vfs_dir):
     tex_vfs_dir = vfs_dir.rsplit("/", 1)[0] + "/threedmr_cache"
     shapes_dir = os.path.join(cache_dir, "threedmr_cache")   # (a session sweep never touches it)
     entries = []
+    stream = bool(d.get("_stream"))
     for i in sel.tolist():
         model = d["sight_model"][i]
-        mp = model_path(model)
+        mp = _stream_model_path(md, model) if stream else model_path(model)
         if not mp or not os.path.isfile(mp):
             continue
         try:

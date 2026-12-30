@@ -1920,6 +1920,8 @@ class Surface:
                 self._queue(key)
             if not self.md.has(key, "roads"):
                 self._queue(key, ("roads",))
+            if not self.md.has(key, "land_use"):
+                self._queue(key, ("land_use",))
 
     def ready(self, lat, lon, radius_m=1000.0, timeout_s=3.0):
         """Fetch the land cover within radius_m now, and the squares and lots (land_use, infrastructure:
@@ -2065,7 +2067,7 @@ class Surface:
                              + np.ascontiguousarray(lo, np.float64).tobytes() + b";")
             h.update(b"#")
         if not bus_only:            # a rebuilt 2GIS areas dataset repaints every block (areaground.signature)
-            h.update(repr(areaground.signature()).encode())
+            h.update(repr(areaground.signature(self.md)).encode())
         return h.digest()
 
     def paint_ground_pads(self, idx, lat, lon):
@@ -2078,8 +2080,12 @@ class Surface:
         # 2GIS areas (areaground.py): grass in the parks, flowerbeds and lawns, paver tiles on the mapped
         # pedestrian areas (the user, 2026-11-28: "grass grows where 2GIS has ... grass in parks").
         try:
+            def _missing_area_cell(key):
+                self._queue(key, ("land_use",))
+                revisit.fault()         # (left out: nothing built now is kept)
             areas = areaground.ordered(float(np.min(lat)), float(np.max(lat)),
-                                       float(np.min(lon)), float(np.max(lon)))
+                                       float(np.min(lon)), float(np.max(lon)),
+                                       md=self.md, on_missing=_missing_area_cell if self.md is not None else None)
         except Exception as e:      # (no areas rather than no ground)
             log.debug("2GIS areas: %s: %s", type(e).__name__, e)
             areas = None
