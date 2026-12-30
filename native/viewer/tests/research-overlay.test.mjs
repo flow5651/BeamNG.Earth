@@ -227,7 +227,7 @@ test('buildCell: вершины сцены драпируются на рель�
   assert.equal(mat.name, 'mat-hd')
 })
 
-test('buildCell: сгенерированный hd_roads пропускается, рисуется сырой roads', async () => {
+test('buildCell: hd_roads заменяет сырой roads, без hd_roads рисуется плоский roads', async () => {
   const world = makeWorld()
   const origin = [LON0, LAT0]
   const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
@@ -260,7 +260,7 @@ test('buildCell: сгенерированный hd_roads пропускаетс�
   }
   assert.equal(r2.buildCell(world.anchor, cell2), true)
   assert.equal(r2.roads.children.length, 1)
-  assert.match(r2.roads.children[0].name, /research roads raw-roads/)
+  assert.match(r2.roads.children[0].name, /research hd_roads hd/)
 })
 
 test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette material', async () => {

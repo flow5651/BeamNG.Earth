@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  accessor, builtDistM, cellKey, cellOf, dedupeBuiltModels, isGeneratedLayer, tileX, tileY,
+  accessor, builtDistM, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer, tileX, tileY,
 } from '../web/research-scene.js'
 
 test('cellOf: Сарапул (центр) попадает в z16-ячейку 16/42565/20309', () => {
@@ -28,11 +28,12 @@ test('tileX/tileY: эллипсоидальный Меркатор и грани
   assert.ok(tileY(-60, 0) > 0.5)
 })
 
-test('isGeneratedLayer: hd_roads (генерация) не рисуется, сырые roads остаются', () => {
-  assert.equal(isGeneratedLayer('hd_roads'), true)
-  assert.equal(isGeneratedLayer('roads'), false)
-  assert.equal(isGeneratedLayer('ground'), false)
-  assert.equal(isGeneratedLayer(null), false)
+test('roadFallbackLayer: hd_roads заменяет плоский слой roads, иначе фолбэк', () => {
+  const cell = (...layers) => ({ meshes: layers.map((layer) => ({ layer })) })
+  assert.equal(roadFallbackLayer(cell('hd_roads', 'roads', 'ground')), null)
+  assert.equal(roadFallbackLayer(cell('roads', 'ground')), 'roads')
+  assert.equal(roadFallbackLayer(cell('ground')), null)
+  assert.equal(roadFallbackLayer(null), null)
 })
 
 test('dedupeBuiltModels: одна модель на дом, ручная важнее авто', () => {
