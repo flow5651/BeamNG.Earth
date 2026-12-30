@@ -534,10 +534,26 @@ class Reader:
             raise
         tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(tmp, "wb") as f:
-            f.write(body)
-        os.replace(tmp, p)
-        return body
+        try:
+            with open(tmp, "wb") as f:
+                f.write(body)
+            try:
+                os.replace(tmp, p)
+            except PermissionError:
+                # Windows: on a cold cache several cell workers ask for the same tile at once, and one of
+                # them is reading p while another replaces it (WinError 5). The tile we fetched is still
+                # valid: use it, and keep p if someone already published a copy.
+                try:
+                    with open(p, "rb") as f:
+                        return f.read()
+                except FileNotFoundError:
+                    return body
+            return body
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     def _parsed_tile(self, tile, kind):
         """(nodes, ways, points) of one server tile, parsed once and kept in memory (the tile serves every layer,
