@@ -19,8 +19,8 @@ const MOD_VERSION = 'viewer-0.1'
 const POSE_S = 0.5             // core.lua POSE_INTERVAL
 const REBASE_M = 8000          // a new anchor once the camera is this far from the origin (Chebyshev)
 const KEEP_NEAR_M = 20000      // a teleport this close keeps what is shown (as a rebase)
-const LOADERS = 8              // files fetched at once
-const GROUND_LOADERS = 3       // ...and how many of them the terrain far tiles may always use (see onFarTile)
+const LOADERS = 48             // files fetched at once
+const GROUND_LOADERS = 48      // ...and how many of them the terrain far tiles may always use (see onFarTile)
 
 // --- loading -----------------------------------------------------------------------------------
 const queue = []
@@ -184,7 +184,16 @@ export class World {
 
   teleport(lat, lon) {
     // the camera's place in the new frame: the anchor snaps, the camera goes exactly where asked
-    return this.requestAnchor(lat, lon, 'teleport')
+    // Ask for the first block centred on that place right away (same grid as followTerrain):
+    // otherwise the anchor's default block at the origin is built and then immediately replaced
+    // by a follow block, doubling terrain loading/rebuild work on a fresh visit.
+    const [slat, slon] = geo.snapAnchor(lat, lon)
+    const a = new geo.Anchor(slat, slon)
+    const [x, y] = a.geodeticToWorld(lat, lon, 0)
+    const span = (this.hello?.blockSize || 1024) * (this.hello?.squareSize || 2)
+    const step = span / 8
+    const cx = Math.round(x / step) * step, cy = Math.round(y / step) * step
+    return this.requestAnchor(lat, lon, 'teleport', cx, cy)
   }
 
   onAnchorReady(msg) {
@@ -370,20 +379,25 @@ export class World {
   onTerrainReady(msg) {
     const p = this.terrainPending
     if (!p || msg.requestId !== p.requestId) return
-    this.terrainPending = null
-    if (msg.anchorId !== this.aid) return
+    if (msg.anchorId !== this.aid) { this.terrainPending = null; return }
+    // Keep terrainPending until setBlock actually applies the new block: followTerrain runs every
+    // frame and would otherwise send another prepare_terrain while the heightmap is still decoding,
+    // cancelling each setBlock via blockToken and flooding earthd.
     this.net.send({ type: 'commit_terrain', anchorId: msg.anchorId, cx: msg.cx, cy: msg.cy })
-    this.setBlock(msg.anchorId, msg)
+    this.setBlock(msg.anchorId, msg, p.requestId)
   }
 
   // the terrain block (hm_<aid>_<cx>_<cy>.png): h = zBase + q16 * maxHeight / 65536, row 0 = north,
   // sample (gx, gy) at (cx - N + 2 gx, cy - N + 2 gy) with gy counted from the south (server/README.md)
-  async setBlock(aid, t) {
+  async setBlock(aid, t, reqId = null) {
     const token = {}
     this.blockToken = token
+    const done = () => { if (reqId != null && this.terrainPending?.requestId === reqId) this.terrainPending = null }
     let png
-    try { png = await decodeGray(await fetchBytes(t.heightmap)) } catch (e) { stats.failed++; stats.lastError = String(e); return }
-    if (this.blockToken !== token) return
+    try { png = await decodeGray(await fetchBytes(t.heightmap)) } catch (e) {
+      stats.failed++; stats.lastError = String(e); done(); return
+    }
+    if (this.blockToken !== token) { done(); return }
     const N = png.width, s = t.squareSize || 2
     const heights = new Float32Array(N * N)    // [gy * N + gx], gy from the south
     for (let row = 0; row < N; row++) {
@@ -420,11 +434,12 @@ export class World {
     const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: 0xd08040, wireframe: true, transparent: true, opacity: 0.35 }))
     mesh.position.set(x0, y0, 0.02)
     const groups = this.anchorGroups(aid)
-    if (!groups) return
+    if (!groups) { done(); return }
     if (this.block?.obj) { this.block.obj.removeFromParent(); dispose(this.block.obj) }
     this.releaseGround()
     groups.block.add(mesh)
     this.block = { aid, cx: t.cx, cy: t.cy, msg: t, obj: mesh, heights, N, s, x0, y0 }
+    done()
     this.emit('block', this.block)
     this.emit('terrain')
     // the surface materials' detail over the ground (grass, pavers, asphalt): built off the masks

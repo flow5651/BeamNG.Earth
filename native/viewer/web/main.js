@@ -20,6 +20,9 @@ const $ = id => document.getElementById(id)
 // --- scene ---
 const canvas = $('view')
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
+// Do not query the shader info logs after linking every program: on a busy map those synchronous
+// driver queries stalled the main thread for seconds while tiles streamed in (loading time).
+renderer.debug.checkShaderErrors = false
 renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1))
 setRenderer(renderer)       // (textures.js: the compressed formats this WebGL takes)
 const scene = new THREE.Scene()
