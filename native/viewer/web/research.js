@@ -22,15 +22,35 @@ const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching t
 
 // Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
 const LIFT = {
-  markings: 1.00,            // painted lines stay above the draped ground/road surface
-  roads: 0.16,
-  ground: 0.07,
+  markings: 0.26,            // painted lines stay just above the draped ground/road surface
+  roads: 0.20,
+  ground: 0.10,
   signs: 0.04,
   fences: 0.06,
   power: 0.06,
   stairs: 0.06,
   props: 0.06,
 }
+
+// Flat 2GIS surfaces (ground, roads, water, markings) arrive as a handful of huge polygons and
+// long ribbons: draping only their original vertices onto the terrain leaves the triangle
+// interiors as flat planes that cut under hills, so the relief pokes through the surface. The
+// drape splits such triangles along their longest edge until the bilinear terrain agrees with
+// the triangle within DRAPE_TOL (and no edge is longer than DRAPE_MAX_EDGE), sampling heightAt
+// at every new vertex. Flat ground stops at the edge cap and needs no error-driven refinement.
+const DRAPE_TOL = 0.04
+const DRAPE_MAX_EDGE = 24
+const DRAPE_MIN_EDGE = 1.0
+// Longest-edge bisection of an equilateral triangle shrinks the longest edge by only ~0.866
+// per split (not 0.5), so a 500 m cell polygon needs ~40 levels to reach the 1 m floor. The
+// depth is only a safety stop; DRAPE_MAX_EDGE / DRAPE_MIN_EDGE / DRAPE_TOL end the recursion.
+const DRAPE_MAX_DEPTH = 64
+// When the terrain heights change after a cell was built (provisional block -> graded block,
+// far tiles streaming in), moving the existing vertices is not enough: the old subdivision may
+// not fit the new relief. A triangle interior off the terrain by more than this schedules a
+// rebuild from the cached cell buffer (adaptive subdivision runs again on the current heights).
+const REBUILD_TOL = 0.06
+const REBUILD_DELAY_MS = 600
 
 // Flat 2GIS-style vector surfaces (asphalt, paving, parks, parking, water, roads, markings)
 // are drawn unlit with their palette colours exactly as given, like the 2GIS map, instead of
@@ -106,6 +126,7 @@ export class Research {
     this.base = serverBase()
     this.error = ''
     this.dirty = true
+    this.rebuildAt = 0
     this.builtFor = null
     this.centerKey = ''
     this.cells = new Map()        // "z/x/y" -> { key, z, x, y, status, manifest, buffer, ... }
@@ -177,12 +198,32 @@ export class Research {
         // Only the ground heights moved (block / far tile): re-drape what is already shown in
         // place. Clearing cells here made every object vanish and refetch on each terrain update.
         this.redrape()
+        // If the old subdivision no longer fits the new relief, rebuild the stale cells from
+        // their cached buffers once the terrain has stopped changing for a moment (so streaming
+        // far tiles do not trigger a rebuild per tile).
+        let stale = false
+        for (const cell of this.cells.values()) if (cell.active && cell.stale) stale = true
+        if (stale) this.rebuildAt = performance.now() + REBUILD_DELAY_MS
+        else this.rebuildAt = 0
       }
       if (anchorChanged || setChanged) this.dropUnwanted(want)
       this.wanted = want
       this.builtFor = a
       this.centerKey = key
       this.dirty = false
+    }
+    // Debounced rebuild of cells whose adaptive drape no longer matches the settled terrain.
+    if (this.rebuildAt && performance.now() >= this.rebuildAt) {
+      this.rebuildAt = 0
+      for (const cell of this.cells.values()) {
+        if (!cell.active || !cell.stale) continue
+        const origin = cell.manifest?.origin
+        if (!Array.isArray(origin) || origin.length < 2) continue
+        const [ox, oy] = a.geodeticToWorld(origin[1], origin[0], 0)
+        if (world.heightAt(ox, oy) == null) continue
+        this.disposeCellGroup(cell)
+        cell.stale = false
+      }
     }
     this.pump()
     this.buildReady(a)
@@ -253,6 +294,7 @@ export class Research {
     cell.geometries = []
     cell.materials = []
     cell.drape = []
+    cell.stale = false
   }
 
   disposeCells(keepBuffers) {
@@ -282,6 +324,7 @@ export class Research {
     }
     for (const cell of this.cells.values()) {
       if (!cell.active) continue
+      let stale = false
       for (const entry of cell.drape || []) {
         const pos = entry.geom.getAttribute('position')
         if (!pos) continue
@@ -291,7 +334,25 @@ export class Research {
         }
         pos.needsUpdate = true
         entry.geom.computeBoundingSphere()
+        // Flat surfaces are non-indexed triangles; check that their interior still matches the
+        // current terrain (the vertices follow it, but the old subdivision may be too coarse).
+        // Only an error that can actually make the terrain poke through the surface (or lift
+        // the surface noticeably) warrants a rebuild; a small curvature residual at the min
+        // edge is hidden by the layer's own lift.
+        if (entry.surface && !stale) {
+          const errTol = Math.max(REBUILD_TOL, (entry.lift ?? 0.1) + 0.01)
+          for (let i = 0; i + 2 < pos.count; i += 3) {
+            const x = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3
+            const y = (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3
+            const z = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3
+            const h = world.heightAt(x, y)
+            if (h == null) continue
+            const off = (entry.zOff[i] + entry.zOff[i + 1] + entry.zOff[i + 2]) / 3
+            if (Math.abs(z - (h + off)) > errTol) { stale = true; break }
+          }
+        }
       }
+      cell.stale = stale
       for (const h of cell.holders || []) drapeObject(h)
     }
     for (const b of this.built.values()) if (b.holder) drapeObject(b.holder)
@@ -358,6 +419,111 @@ export class Research {
     }
   }
 
+  // Decode one primitive of a flat 2GIS surface, split its oversized triangles along the longest
+  // edge (so the relief cannot poke through the flat interior) and drape every vertex onto the
+  // terrain. Colours are decoded from sRGB to linear for the unlit palette material.
+  drapeSurfacePrimitive(prim, buffer, ox, oy, lift, world, h0) {
+    const src = accessor(buffer, prim.attributes.position)
+    const count = src.length / 3
+    const colRef = prim.attributes?.color
+    const srcColor = colRef ? accessor(buffer, colRef) : null
+    const colSize = colRef ? (colRef.itemSize ?? 4) : 0
+    const rawScale = colRef?.componentType === 'uint8' ? 1 / 255 : 1
+    const lin = srcColor ? new Float32Array(srcColor.length) : null
+    if (srcColor) {
+      for (let i = 0; i < srcColor.length; i++) {
+        if (colSize === 4 && i % 4 === 3) lin[i] = srcColor[i] * rawScale
+        else lin[i] = srgbToLinear(srcColor[i] * rawScale)
+      }
+    }
+    const uvRef = prim.attributes?.uv
+    const srcUv = uvRef ? accessor(buffer, uvRef) : null
+    const uvSize = uvRef ? (uvRef.itemSize ?? 2) : 0
+    const heightOf = (lx, ly) => {
+      const h = world.heightAt(ox + lx, oy + ly)
+      return h == null ? h0 : h
+    }
+    const makeVertex = (i) => {
+      const lx = src[3 * i], ly = src[3 * i + 1], lz = src[3 * i + 2]
+      let c = null
+      if (lin) {
+        c = new Array(colSize)
+        for (let k = 0; k < colSize; k++) c[k] = lin[i * colSize + k]
+      }
+      let uv = null
+      if (srcUv) {
+        uv = new Array(uvSize)
+        for (let k = 0; k < uvSize; k++) uv[k] = srcUv[i * uvSize + k]
+      }
+      return { lx, ly, lz, h: heightOf(lx, ly), c, uv }
+    }
+    const mixVertex = (a, b) => {
+      const lx = (a.lx + b.lx) / 2, ly = (a.ly + b.ly) / 2
+      const v = { lx, ly, lz: (a.lz + b.lz) / 2, h: heightOf(lx, ly), c: null, uv: null }
+      if (a.c) {
+        v.c = new Array(a.c.length)
+        for (let k = 0; k < a.c.length; k++) v.c[k] = (a.c[k] + b.c[k]) / 2
+      }
+      if (a.uv) {
+        v.uv = new Array(a.uv.length)
+        for (let k = 0; k < a.uv.length; k++) v.uv[k] = (a.uv[k] + b.uv[k]) / 2
+      }
+      return v
+    }
+    const outPos = [], outCol = [], outUv = [], outOff = []
+    const emit = (v) => {
+      outPos.push(ox + v.lx, oy + v.ly, v.h + v.lz + lift)
+      outOff.push(v.lz + lift)
+      if (lin) for (let k = 0; k < v.c.length; k++) outCol.push(v.c[k])
+      if (srcUv) for (let k = 0; k < v.uv.length; k++) outUv.push(v.uv[k])
+    }
+    const edgeErr = (a, b) => {
+      const mx = (a.lx + b.lx) / 2, my = (a.ly + b.ly) / 2
+      return Math.abs(heightOf(mx, my) - (a.h + b.h) / 2)
+    }
+    const stack = []
+    const pushTri = (a, b, c, depth) => stack.push([a, b, c, depth])
+    const idx = prim.indices ? accessor(buffer, prim.indices) : null
+    const triCount = idx ? Math.floor(idx.length / 3) : Math.floor(count / 3)
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx[3 * t] : 3 * t
+      const i1 = idx ? idx[3 * t + 1] : 3 * t + 1
+      const i2 = idx ? idx[3 * t + 2] : 3 * t + 2
+      stack.length = 0
+      pushTri(makeVertex(i0), makeVertex(i1), makeVertex(i2), 0)
+      while (stack.length) {
+        const [a, b, c, depth] = stack.pop()
+        const e0 = edgeErr(a, b), e1 = edgeErr(b, c), e2 = edgeErr(c, a)
+        const d0 = Math.hypot(a.lx - b.lx, a.ly - b.ly)
+        const d1 = Math.hypot(b.lx - c.lx, b.ly - c.ly)
+        const d2 = Math.hypot(c.lx - a.lx, c.ly - a.ly)
+        const maxLen = Math.max(d0, d1, d2)
+        const cx = (a.lx + b.lx + c.lx) / 3, cy = (a.ly + b.ly + c.ly) / 3
+        const cErr = Math.abs(heightOf(cx, cy) - (a.h + b.h + c.h) / 3)
+        const longest = d0 >= d1 && d0 >= d2 ? 0 : (d1 >= d2 ? 1 : 2)
+        // Always bisect the longest edge (Rivara): every level shrinks the longest edge by at
+        // most ~0.866 (never below MIN_EDGE), so the depth is bounded and no sliver lineage can
+        // keep splitting a short error edge forever.
+        const needSplit = maxLen > DRAPE_MAX_EDGE || Math.max(e0, e1, e2) > DRAPE_TOL || cErr > DRAPE_TOL
+        if (!needSplit || maxLen < DRAPE_MIN_EDGE || depth >= DRAPE_MAX_DEPTH) {
+          emit(a); emit(b); emit(c)
+          continue
+        }
+        const pick = longest
+        const v = [a, b, c]
+        const o = v[(pick + 2) % 3]
+        const m = mixVertex(v[pick], v[(pick + 1) % 3])
+        pushTri(v[pick], m, o, depth + 1)
+        pushTri(m, v[(pick + 1) % 3], o, depth + 1)
+      }
+    }
+    const geom = new THREE.BufferGeometry()
+    geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outPos), 3))
+    if (lin) geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(outCol), colSize, false))
+    if (srcUv) geom.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(outUv), uvSize))
+    return { geom, zOff: new Float32Array(outOff) }
+  }
+
   // Decode one cell's meshes, drape every vertex onto the ground and collect instances.
   buildCell(a, cell) {
     const world = this.world
@@ -397,57 +563,51 @@ export class Research {
         cellMats.push(mat)
       }
       const lift = LIFT[meshDef.layer] ?? 0.1
+      const surface = isSurfaceMaterial(def.id)
       for (const prim of meshDef.primitives || []) {
         const refPos = prim.attributes?.position
         if (!refPos) continue
-        const src = accessor(buffer, refPos)
-        const n = src.length / 3
-        const pos = new Float32Array(src.length)
-        const zOff = new Float32Array(n)
-        for (let i = 0; i < n; i++) {
-          const lx = src[3 * i], ly = src[3 * i + 1], lz = src[3 * i + 2]
-          const wx = ox + lx, wy = oy + ly
-          const h = world.heightAt(wx, wy)
-          pos[3 * i] = wx
-          pos[3 * i + 1] = wy
-          pos[3 * i + 2] = (h == null ? h0 : h) + lz + lift
-          zOff[i] = lz + lift
-        }
-        const geom = new THREE.BufferGeometry()
-        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-        drape.push({ geom, zOff })
-        if (prim.attributes?.normal) {
-          const r = prim.attributes.normal
-          geom.setAttribute('normal', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 3))
+        let geom, zOff
+        if (surface) {
+          // Flat 2GIS surfaces are unlit: split big triangles and drape them so the terrain
+          // never pokes through the polygon interior (and keep colours linear, sRGB decoded).
+          const builtPrim = this.drapeSurfacePrimitive(prim, buffer, ox, oy, lift, world, h0)
+          geom = builtPrim.geom
+          zOff = builtPrim.zOff
         } else {
-          geom.computeVertexNormals()
-        }
-        if (prim.attributes?.color) {
-          const r = prim.attributes.color
-          const srcColor = accessor(buffer, r)
-          if (isSurfaceMaterial(def.id)) {
-            // scene cells store palette colours as sRGB (uint8); vertex colours in three.js are
-            // linear, so decode them to make the unlit surface show the palette colour itself.
-            const itemSize = r.itemSize ?? 4
-            const rawScale = r.componentType === 'uint8' ? 1 / 255 : 1
-            const lin = new Float32Array(srcColor.length)
-            for (let i = 0; i < srcColor.length; i++) {
-              if (itemSize === 4 && i % 4 === 3) {
-                lin[i] = srcColor[i] * rawScale
-              } else {
-                lin[i] = srgbToLinear(srcColor[i] * rawScale)
-              }
-            }
-            geom.setAttribute('color', new THREE.BufferAttribute(lin, itemSize, false))
+          const src = accessor(buffer, refPos)
+          const n = src.length / 3
+          const pos = new Float32Array(src.length)
+          zOff = new Float32Array(n)
+          for (let i = 0; i < n; i++) {
+            const lx = src[3 * i], ly = src[3 * i + 1], lz = src[3 * i + 2]
+            const wx = ox + lx, wy = oy + ly
+            const h = world.heightAt(wx, wy)
+            pos[3 * i] = wx
+            pos[3 * i + 1] = wy
+            pos[3 * i + 2] = (h == null ? h0 : h) + lz + lift
+            zOff[i] = lz + lift
+          }
+          geom = new THREE.BufferGeometry()
+          geom.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+          if (prim.attributes?.normal) {
+            const r = prim.attributes.normal
+            geom.setAttribute('normal', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 3))
           } else {
+            geom.computeVertexNormals()
+          }
+          if (prim.attributes?.color) {
+            const r = prim.attributes.color
+            const srcColor = accessor(buffer, r)
             geom.setAttribute('color', new THREE.BufferAttribute(srcColor, r.itemSize ?? 4, !!r.normalized))
           }
+          if (prim.attributes?.uv) {
+            const r = prim.attributes.uv
+            geom.setAttribute('uv', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 2))
+          }
+          if (prim.indices) geom.setIndex(new THREE.BufferAttribute(accessor(buffer, prim.indices), 1))
         }
-        if (prim.attributes?.uv) {
-          const r = prim.attributes.uv
-          geom.setAttribute('uv', new THREE.BufferAttribute(accessor(buffer, r), r.itemSize ?? 2))
-        }
-        if (prim.indices) geom.setIndex(new THREE.BufferAttribute(accessor(buffer, prim.indices), 1))
+        drape.push({ geom, zOff, surface, lift })
         cellGeoms.push(geom)
         const mesh = new THREE.Mesh(geom, mat)
         mesh.name = `research ${meshDef.layer} ${meshDef.id}`
@@ -464,6 +624,7 @@ export class Research {
     cell.drape = drape
     cell.holders = []
     cell.active = true
+    cell.stale = false
     cell.buildId = (cell.buildId || 0) + 1
     const buildId = cell.buildId
 

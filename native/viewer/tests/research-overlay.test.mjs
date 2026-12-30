@@ -42,6 +42,7 @@ export class BufferAttribute {
   get count() { return this.array.length / this.itemSize }
   getX(i) { return this.array[i * this.itemSize] }
   getY(i) { return this.array[i * this.itemSize + 1] }
+  getZ(i) { return this.array[i * this.itemSize + 2] }
   setZ(i, v) { this.array[i * this.itemSize + 2] = v }
 }
 export class BufferGeometry {
@@ -214,7 +215,7 @@ test('buildCell: вершины сцены драпируются на рель�
     const wy = oy + ly
     assert.ok(Math.abs(got[3 * i] - wx) < 1e-4)
     assert.ok(Math.abs(got[3 * i + 1] - wy) < 1e-4)
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.16)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + lz + 0.20)) < 1e-4)
   }
   const mat = mesh.material
   assert.equal(mat.alphaTest, 0.4)
@@ -328,6 +329,52 @@ test('buildCell: ground overlays draw in 2GIS stacking order without depth write
   assert.ok(order('mat_playground') < order('mat_water'))
 })
 
+test('buildCell: big surface polygons are split and draped so the relief cannot poke through', async () => {
+  const world = makeWorld()
+  world.heightAt = (x, y) => 10 + 0.003 * x * x + 0.002 * y * y
+  const research = new Research(world, makeRoot())
+  const origin = [LON0, LAT0]
+  // One 200 x 200 m quad (two huge triangles) on a strongly curved hill.
+  const positions = [
+    -100, -100, 0, 100, -100, 0, 100, 100, 0,
+    -100, -100, 0, 100, 100, 0, -100, 100, 0,
+  ]
+  const cell = {
+    key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
+    manifest: {
+      contract: 'scene.cell/1.0',
+      origin,
+      materials: [{ id: 'mat_paving' }],
+      meshes: [{
+        id: 'm-paving', layer: 'ground', material: 'mat_paving',
+        primitives: [{ attributes: { position: posRef(6) } }],
+      }],
+    },
+    buffer: makeBuffer(positions),
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  const mesh = research.ground.children[0]
+  const pos = mesh.geometry.attributes.position
+  assert.ok(pos.count > 18, 'the huge triangles must be subdivided')
+  const arr = pos.array
+  let maxEdge = 0, maxPoke = 0
+  for (let t = 0; t < pos.count / 3; t++) {
+    const a = [arr[9 * t], arr[9 * t + 1], arr[9 * t + 2]]
+    const b = [arr[9 * t + 3], arr[9 * t + 4], arr[9 * t + 5]]
+    const c = [arr[9 * t + 6], arr[9 * t + 7], arr[9 * t + 8]]
+    maxEdge = Math.max(maxEdge, Math.hypot(a[0] - b[0], a[1] - b[1]), Math.hypot(b[0] - c[0], b[1] - c[1]), Math.hypot(c[0] - a[0], c[1] - a[1]))
+    for (const [u, v, g] of [[1 / 3, 1 / 3, 1 / 3], [0.5, 0.5, 0], [0, 0.5, 0.5], [0.5, 0, 0.5]]) {
+      const x = a[0] * u + b[0] * v + c[0] * g
+      const y = a[1] * u + b[1] * v + c[1] * g
+      const z = a[2] * u + b[2] * v + c[2] * g
+      maxPoke = Math.max(maxPoke, world.heightAt(x, y) - z)
+    }
+  }
+  assert.ok(maxEdge <= 26, `edges stay near the 24 m cap, got ${maxEdge}`)
+  // + 0.10 m ground lift: the terrain may come within the 4 cm drape tolerance but never poke through.
+  assert.ok(maxPoke < 0.10, `terrain poked ${maxPoke} m through the surface`)
+})
+
 test('redrape: new terrain heights move built meshes and instances without refetching', async () => {
   const world = makeWorld()
   let base = 10
@@ -369,7 +416,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
   for (let i = 0; i < 3; i++) {
     const wx = ox + positions[3 * i]
     const wy = oy + positions[3 * i + 1]
-    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.16)) < 1e-4)
+    assert.ok(Math.abs(got[3 * i + 2] - (world.heightAt(wx, wy) + positions[3 * i + 2] + 0.20)) < 1e-4)
   }
   assert.ok(Math.abs(holder.position.z - (world.heightAt(5, 6) + 0.06)) < 1e-4)
   assert.equal(mesh.geometry.attributes.position.needsUpdate, true)
@@ -428,4 +475,67 @@ test('dirty update: new terrain heights keep cells, buffers and meshes and only 
   assert.equal(cell.active, true)
   assert.equal(research.ground.children[0], mesh)
   assert.ok(mesh.geometry.attributes.position.array[2] > 29)
+})
+
+test('dirty update: terrain that stops fitting the old subdivision is rebuilt from the cached buffer', async () => {
+  const world = makeWorld()
+  let curved = false
+  world.heightAt = (x, y) => curved ? 10 + 0.002 * x * x + 0.0015 * y * y : 10 + 0.01 * x - 0.02 * y
+  world.block = { heights: null }
+  world.farDone = { type: 'far_done' }
+  world.lat = LAT0
+  world.lon = LON0
+  const research = new Research(world, makeRoot())
+  research.builtCatalog = []
+  const c = cellOf(LAT0, LON0, 16)
+  const centerKey = cellKey(c.z, c.x, c.y)
+  const origin = [LON0, LAT0]
+  const positions = [
+    -100, -100, 0, 100, -100, 0, 100, 100, 0,
+    -100, -100, 0, 100, 100, 0, -100, 100, 0,
+  ]
+  const manifest = {
+    contract: 'scene.cell/1.0',
+    origin,
+    materials: [{ id: 'mat_paving' }],
+    meshes: [{
+      id: 'm0', layer: 'ground', material: 'mat_paving',
+      primitives: [{ attributes: { position: posRef(6) } }],
+    }],
+  }
+  const cell = {
+    key: centerKey, z: c.z, x: c.x, y: c.y, status: 'ready',
+    manifest, buffer: makeBuffer(positions),
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  research.cells.set(centerKey, cell)
+  research.wanted = new Set([centerKey])
+  research.builtFor = world.anchor
+  research.centerKey = centerKey
+  const oldMesh = research.ground.children[0]
+  const firstBuildId = cell.buildId
+
+  curved = true
+  research.dirty = true
+  research.update()
+  assert.equal(cell.active, true)
+  assert.equal(cell.stale, true)
+  assert.equal(research.ground.children[0], oldMesh, 'the old mesh stays until the deferred rebuild')
+  assert.ok(research.rebuildAt > performance.now(), 'the rebuild is debounced while terrain may still stream')
+
+  research.rebuildAt = performance.now() - 1
+  research.update()
+  assert.equal(cell.active, true)
+  assert.ok(cell.buildId > firstBuildId, 'the cell was rebuilt from the cached buffer')
+  assert.notEqual(research.ground.children[0], oldMesh)
+  assert.equal(research.ground.children[0], research.ground.children[0])
+  const pos = research.ground.children[0].geometry.attributes.position
+  let maxPoke = 0
+  for (let t = 0; t < pos.count / 3; t++) {
+    const x = (pos.getX(3 * t) + pos.getX(3 * t + 1) + pos.getX(3 * t + 2)) / 3
+    const y = (pos.getY(3 * t) + pos.getY(3 * t + 1) + pos.getY(3 * t + 2)) / 3
+    const z = (pos.getZ(3 * t) + pos.getZ(3 * t + 1) + pos.getZ(3 * t + 2)) / 3
+    maxPoke = Math.max(maxPoke, world.heightAt(x, y) - z)
+  }
+  assert.ok(maxPoke < 0.10, `terrain poked ${maxPoke} m through the rebuilt surface`)
 })

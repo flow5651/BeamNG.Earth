@@ -247,6 +247,7 @@ export class World {
       if (e.groups) for (const g of Object.values(e.groups)) { g.removeFromParent(); dispose(g) }
       this.anchors.delete(aid)
     }
+    this.emit('terrain')
   }
 
   // previous anchors whose tiles are still shown (pose.held)
@@ -425,6 +426,7 @@ export class World {
     groups.block.add(mesh)
     this.block = { aid, cx: t.cx, cy: t.cy, msg: t, obj: mesh, heights, N, s, x0, y0 }
     this.emit('block', this.block)
+    this.emit('terrain')
     // the surface materials' detail over the ground (grass, pavers, asphalt): built off the masks
     // earthd wrote beside the heightmap (server/surface.py), which the game uses as its terrain layers,
     // and the paved areas' own vector rings (server/earthd.py _area_rings, areas.js) over them
@@ -538,7 +540,12 @@ export class World {
   onFarTile(msg) {
     const k = this.farKey(msg.anchorId, msg.key)
     const old = this.far.get(k)
-    if (old) { if (old.obj) { old.obj.removeFromParent(); dispose(old.obj) } this.releaseSlot(old) }
+    if (old) {
+      const wasShown = !!(old.obj && old.obj.parent)
+      if (old.obj) { old.obj.removeFromParent(); dispose(old.obj) }
+      this.releaseSlot(old)
+      if (wasShown) this.emit('terrain')
+    }
     const t = { msg, aid: k.startsWith('0:') ? 0 : msg.anchorId, obj: null, loaded: false, ok: false }
     if (msg.slotSerial != null && msg.material) {
       const n = /_(\d+)$/.exec(msg.material)
@@ -632,6 +639,7 @@ export class World {
       t.obj.position.set(m.pos[0], m.pos[1], m.pos[2])
       groups.ground.add(t.obj)
     }
+    this.emit('terrain')
   }
 
   // global far tile (key m<z>_x_y): placed rigidly at its pivot from its own frame (farfield.lua placeGlobal)
@@ -655,6 +663,7 @@ export class World {
     this.far.delete(k)
     if (t.obj) { t.obj.removeFromParent(); dispose(t.obj) }
     this.releaseSlot(t)
+    this.emit('terrain')
   }
 
   onRetex(msg) {

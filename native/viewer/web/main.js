@@ -296,7 +296,7 @@ world.on((ev, d) => {
   } else if (ev === 'rebased') {
     camera.position.set(d.x, d.y, d.z)
     controls.apply()
-  } else if (ev === 'far_done' || ev === 'block' || ev === 'anchor') {
+  } else if (ev === 'far_done' || ev === 'block' || ev === 'anchor' || ev === 'terrain') {
     research.markDirty()
   }
 })
