@@ -42,6 +42,30 @@ function isSurfaceMaterial(id) {
   return SURFACE_MATERIAL_RE.test(String(id || ''))
 }
 
+// Ground surfaces are coplanar-ish overlays a few centimetres apart (2GIS immersive parks: the
+// pedestrian-zone base under the lawn, paths, playground outlines and asphalt). A depth buffer at
+// the viewer's far plane cannot separate millimetres at a few hundred metres, so they z-fight
+// and the base polygon can win over the lawn. Draw them without depth writes in the 2GIS stacking
+// order: the terrain/roads/buildings already wrote depth, and the later ground layer wins.
+const GROUND_ORDER = {
+  mat_ground: 10,
+  mat_embankment: 11,
+  mat_park: 12,
+  mat_paving: 13,
+  mat_asphalt: 14,
+  mat_parking: 15,
+  mat_playground: 16,
+  mat_water: 17,
+}
+
+function groundOrder(id) {
+  return GROUND_ORDER[String(id || '')] || 0
+}
+
+function isGroundSurface(id) {
+  return groundOrder(id) > 0
+}
+
 function srgbToLinear(v) {
   return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
 }
@@ -293,12 +317,14 @@ export class Research {
     const transparent = def.transparent ?? (opacity < 1 || alphaTest > 0 || !!def.alphaMap)
     const side = def.doubleSided ? THREE.DoubleSide : THREE.FrontSide
     const unlit = isSurfaceMaterial(def.id)
+    const groundSurface = isGroundSurface(def.id)
     const common = {
       vertexColors: true,
       side,
       transparent,
       opacity,
       alphaTest,
+      depthWrite: !groundSurface,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -425,6 +451,7 @@ export class Research {
         cellGeoms.push(geom)
         const mesh = new THREE.Mesh(geom, mat)
         mesh.name = `research ${meshDef.layer} ${meshDef.id}`
+        mesh.renderOrder = groundOrder(def.id)
         mesh.userData = { layer: meshDef.layer, featureIds: !!prim.featureIds }
         built.push([target, mesh])
       }

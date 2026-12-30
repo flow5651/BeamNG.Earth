@@ -290,8 +290,42 @@ test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette ma
   const ground = research.ground.children[0]
   assert.equal(ground.material.isBasic, true)
   assert.equal(ground.material.toneMapped, false)
+  assert.equal(ground.material.depthWrite, false)
+  assert.equal(ground.renderOrder, 14)
   const sign = research.signs.children[0]
   assert.equal(sign.material.isStandard, true)
+})
+
+test('buildCell: ground overlays draw in 2GIS stacking order without depth writes', async () => {
+  const world = makeWorld()
+  const research = new Research(world, makeRoot())
+  const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
+  const ids = ['mat_ground', 'mat_park', 'mat_paving', 'mat_asphalt', 'mat_playground', 'mat_water']
+  const cell = {
+    key: '16/1/1', z: 16, x: 1, y: 1, status: 'ready',
+    manifest: {
+      contract: 'scene.cell/1.0',
+      origin: [LON0, LAT0],
+      materials: ids.map((id) => ({ id })),
+      meshes: ids.map((id, i) => ({
+        id: `m${i}`, layer: 'ground', material: id,
+        primitives: [{ attributes: { position: posRef(3) } }],
+      })),
+    },
+    buffer: buf,
+  }
+  assert.equal(research.buildCell(world.anchor, cell), true)
+  const byName = new Map([...research.ground.children, ...research.water.children]
+    .map((m) => [m.material.name, m]))
+  for (const id of ids) {
+    assert.equal(byName.get(id).material.depthWrite, false, id)
+  }
+  const order = (id) => byName.get(id).renderOrder
+  assert.ok(order('mat_ground') < order('mat_park'))
+  assert.ok(order('mat_park') < order('mat_paving'))
+  assert.ok(order('mat_paving') < order('mat_asphalt'))
+  assert.ok(order('mat_asphalt') < order('mat_playground'))
+  assert.ok(order('mat_playground') < order('mat_water'))
 })
 
 test('redrape: new terrain heights move built meshes and instances without refetching', async () => {
