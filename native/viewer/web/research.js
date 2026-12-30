@@ -1,16 +1,17 @@
 // The research overlay: our own world from the Python scene backend (twin/scene, scene.cell/1.0)
-// at the data server: HD roads (2GIS + Yandex, intersections, measured widths, parking), road
-// signs and traffic lights, trees by our tree areas, street props, plus our built GLB houses.
+// at the data server: raw ordinary 2GIS roads (simple ribbons, as 2GIS draws them), road signs
+// and traffic lights, trees by our tree areas, street props, plus our built GLB houses.
 // The viewer generates nothing: it decodes the finished scene.bin buffers and GLB models from
 // the research server (http://127.0.0.1:8787 by default, ?research= or window.BNGE_RESEARCH_SERVER)
-// and drapes them onto earthd's ground in the current anchor's world.
+// and drapes them onto earthd's ground in the current anchor's world. Generated HD roads
+// (intersections, pockets, measured widths) are the mod's business, not the viewer's.
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
-import { accessor, cellKey, cellOf, dedupeBuiltModels, roadFallbackLayer } from './research-scene.js'
+import { accessor, cellKey, cellOf, dedupeBuiltModels, isGeneratedLayer } from './research-scene.js'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8787'
-const CELL_Z = 16            // z16 cells already carry signs (sidecar from z>=16), HD roads, trees and props
+const CELL_Z = 16            // z16 cells already carry signs (sidecar from z>=16), roads, trees and props
 const RING = 1               // 3x3 cells around the camera's ground point
 const MAX_CONCURRENT = 4     // cell requests in flight at once (the Python service pool is shared)
 const MAX_RANGE_M = 40000    // our data server covers one city; elsewhere there is nothing to draw
@@ -21,9 +22,8 @@ const DRACO_PATH = '/vendor/draco/gltf/'   // vendored decoder of the matching t
 
 // Metres above earthd's terrain per backend layer (avoids z-fighting with its ground and roads).
 const LIFT = {
-  hd_roads: 0.16,
-  markings: 1.00,            // painted lines stay above the draped ground/HD surface
-  roads: 0.16,               // fallback when a cell has no hd_roads mesh
+  markings: 1.00,            // painted lines stay above the draped ground/road surface
+  roads: 0.16,
   ground: 0.07,
   signs: 0.04,
   fences: 0.06,
@@ -46,11 +46,13 @@ function srgbToLinear(v) {
   return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
 }
 
-// scene.cell layer -> overlay group. Raw `roads`/`buildings` are not drawn: HD roads carry
-// their own widths, and earthd draws the base buildings itself. `markings` are the painted
-// lines of the 2GIS immersive layer (parking bays, lane lines) and belong to the roads group.
+// scene.cell layer -> overlay group. Raw `roads` is the ordinary 2GIS road layer from the
+// server; generated `hd_roads` (intersections, pockets, measured widths) is NOT drawn: the
+// mod builds that in game. Raw `buildings` are not drawn: earthd draws them itself.
+// `markings` are the painted lines of the 2GIS immersive layer (parking bays, lane lines)
+// and belong to the roads group.
 const LAYER_GROUP = {
-  hd_roads: 'roads',
+  roads: 'roads',
   markings: 'roads',
   ground: 'ground',
   signs: 'signs',
@@ -352,12 +354,10 @@ export class Research {
       for (const m of cellMats) m.dispose()
     }
 
-    const roadFallback = roadFallbackLayer(manifest)
     for (const meshDef of manifest.meshes || []) {
+      if (isGeneratedLayer(meshDef.layer)) continue
       const def = definitions.get(meshDef.material) || { id: meshDef.material }
-      let groupName = meshDef.layer === 'roads'
-        ? (roadFallback === 'roads' ? 'roads' : undefined)
-        : LAYER_GROUP[meshDef.layer]
+      let groupName = LAYER_GROUP[meshDef.layer]
       // Water is its own switch: it stays on when the ground and parking overlay is hidden,
       // and the ground layer's pastel fills never draw over the rivers (mat_water is the
       // provider-neutral surface material of the scene backend).

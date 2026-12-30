@@ -190,7 +190,7 @@ test('buildCell: вершины сцены драпируются на рель�
     }],
     meshes: [{
       id: 'm0',
-      layer: 'hd_roads',
+      layer: 'roads',
       material: 'mat-hd',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
@@ -204,7 +204,7 @@ test('buildCell: вершины сцены драпируются на рель�
   assert.equal(research.roads.children.length, 1)
   assert.equal(research.ground.children.length, 0)
   const mesh = research.roads.children[0]
-  assert.match(mesh.name, /research hd_roads m0/)
+  assert.match(mesh.name, /research roads m0/)
   const got = Array.from(mesh.geometry.attributes.position.array)
   for (let i = 0; i < 3; i++) {
     const lx = positions[3 * i]
@@ -226,7 +226,7 @@ test('buildCell: вершины сцены драпируются на рель�
   assert.equal(mat.name, 'mat-hd')
 })
 
-test('buildCell: без hd_roads рисуется плоский слой roads, с hd_roads — нет', async () => {
+test('buildCell: сгенерированный hd_roads пропускается, рисуется сырой roads', async () => {
   const world = makeWorld()
   const origin = [LON0, LAT0]
   const buf = makeBuffer([0, 0, 0, 1, 0, 0, 0, 1, 0])
@@ -259,7 +259,7 @@ test('buildCell: без hd_roads рисуется плоский слой roads,
   }
   assert.equal(r2.buildCell(world.anchor, cell2), true)
   assert.equal(r2.roads.children.length, 1)
-  assert.match(r2.roads.children[0].name, /research hd_roads hd/)
+  assert.match(r2.roads.children[0].name, /research roads raw-roads/)
 })
 
 test('buildCell: markings go to roads and 2GIS surfaces use the unlit palette material', async () => {
@@ -306,7 +306,7 @@ test('redrape: new terrain heights move built meshes and instances without refet
     origin,
     materials: [{ id: 'mat-hd', roughness: 0.7 }],
     meshes: [{
-      id: 'm0', layer: 'hd_roads', material: 'mat-hd',
+      id: 'm0', layer: 'roads', material: 'mat-road',
       primitives: [{ attributes: { position: posRef(3) } }],
     }],
   }
