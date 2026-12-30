@@ -111,7 +111,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(str(self.feats.attrs["osm_sidewalk"][3]), "")
         self.assertEqual(str(self.feats.attrs["name"][2]), "Мира")
         self.assertEqual(str(self.feats.attrs["subtype"][0]), "road")
-        self.assertEqual(str(self.feats.attrs["src_dataset"][0]), "yandex")
+        self.assertEqual(str(self.feats.attrs["src_dataset"][0]), "2gis")
         # cx/cy are the way's bbox centre (lon, lat): the primary runs 53.02 -> 53.03
         self.assertAlmostEqual(float(self.feats.attrs["cx"][2]), 53.025, places=5)
         self.assertAlmostEqual(float(self.feats.attrs["cy"][2]), 56.00, places=5)
@@ -147,7 +147,7 @@ class AreaTest(unittest.TestCase):
         self.assertEqual(str(f.attrs["class"][0]), "building")
         self.assertEqual(str(f.attrs["subtype"][0]), "building")
         self.assertAlmostEqual(float(f.attrs["height"][0]), 9.0, places=5)
-        self.assertEqual(str(f.attrs["src_dataset"][0]), "yandex")
+        self.assertEqual(str(f.attrs["src_dataset"][0]), "2gis")
         self.assertEqual(str(f.attrs["src_record"][0]), "-10")
         # the ring is closed: its first and last vertices are the same
         ring = f.parts(0)[0][0]
@@ -248,7 +248,11 @@ class ReaderTest(unittest.TestCase):
             self.assertEqual(len(r.query(AREA_KEY, "buildings")), 1)
             self.assertEqual(len(r.query(AREA_KEY, "water")), 1)
             self.assertEqual(len(r.query(AREA_KEY, "land_use")), 3)
-            self.assertEqual(len(f.calls), len(yr.server_tiles(AREA_KEY)))   # parsed once, kept in memory
+            # buildings read the finer z15 tiles (point_tiles); the other layers share the cell's z14 tiles
+            self.assertEqual(len(f.calls), len(yr.server_tiles(AREA_KEY)) + len(yr.point_tiles(AREA_KEY)))
+            r.query(AREA_KEY, "buildings")                      # cached, no second request
+            r.query(AREA_KEY, "water")
+            self.assertEqual(len(f.calls), len(yr.server_tiles(AREA_KEY)) + len(yr.point_tiles(AREA_KEY)))
 
 
 class SourceSwitchTest(unittest.TestCase):
@@ -283,8 +287,8 @@ class MissingNodeTest(unittest.TestCase):
 class ProvenanceTest(unittest.TestCase):
     def test_record_has_datasets(self):
         p = yr.provenance(7)
-        self.assertEqual(p["id"], "yandex:map-data")
-        self.assertEqual(p["datasets"], [{"dataset": "yandex", "license": "Yandex Maps terms of use",
+        self.assertEqual(p["id"], "2gis:map-data")
+        self.assertEqual(p["datasets"], [{"dataset": "2gis", "license": "2GIS Terms of Use",
                                           "features": 7}])
 
     def test_two_layers_of_the_same_id_merge(self):
@@ -298,7 +302,7 @@ class ProvenanceTest(unittest.TestCase):
             merged[k] = merged.get(k, 0) + d["features"]
         provs[b["id"]]["datasets"] = [{"dataset": x, "license": y, "features": n}
                                       for (x, y), n in sorted(merged.items())]
-        self.assertEqual(provs[b["id"]]["datasets"], [{"dataset": "yandex", "license": "Yandex Maps terms of use",
+        self.assertEqual(provs[b["id"]]["datasets"], [{"dataset": "2gis", "license": "2GIS Terms of Use",
                                                        "features": 15}])
 
 

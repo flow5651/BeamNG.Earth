@@ -4477,14 +4477,14 @@ def _spec_inputs_made(feats):
                                a.get("osm_sidewalk"), None if cr is None or not len(cr.feature) else
                                np.ascontiguousarray(cr.feature, np.int64))
     cls, elig, ring = sc["cls"], sc["elig_pre"], sc["ring"]
-    # Walkways build only from our map-data server (yandexosm.py tags its rows src_dataset "yandex"): another
-    # source's footway / path / steps / pedestrian (Overture's transport segments) stays left out, as it was before.
+    # Walkways build only from our map-data server (yandexosm.py tags its rows src_dataset "2gis", old cache rows
+    # "yandex"): another source's footway / path / steps / pedestrian (Overture's transport segments) stays left out.
     walk = np.fromiter((c in WALK_CLASSES for c in cls_s), bool, n)
     ours = np.zeros(n, bool)
     if walk.any():
         src = a.get("src_dataset")
         ours = np.zeros(n, bool) if src is None else np.fromiter(
-            (str(v) == "yandex" for v in src.tolist()), bool, n)
+            (str(v) in ("2gis", "yandex") for v in src.tolist()), bool, n)
     has_w, wv = _rule_cols(width_table(feats), n)
     has_ow, owv = _rule_cols(rules.get("oneway"), n)
     has_k, kv = _rule_cols(rules.get("max_speed_kmh"), n)
@@ -4533,7 +4533,7 @@ def _spec_inputs_made(feats):
                          bool, n)
     sides = sc["sides"]
     elig = sc["elig"]               # (a cycleway is a street only with its pavements mapped on it: STYLE's "cycleway")
-    if walk.any():                  # Walkways build only from our map-data server (yandexosm.py: src_dataset "yandex")
+    if walk.any():                  # Walkways build only from our map-data server (yandexosm.py: src_dataset "2gis")
         elig &= ~walk | ours
     se = np.zeros(n, bool)
     if n:
@@ -16087,7 +16087,7 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
     # Our map-data server's walkways (yandexosm.py, BNE_MAP_SERVER) carry their own surface: map them as the
     # sidewalk profile with that surface even when the European street-edge profiles are off. Only the surface-aware
     # mapped walks are widened this way; the profile, palette and street widths stay behind BNE_EU_ROAD_DETAILS.
-    ours = any(f is not None and "yandex" in set(map(str, f.attrs.get("src_dataset", ())))
+    ours = any(f is not None and ({"2gis", "yandex"} & set(map(str, f.attrs.get("src_dataset", ()))))
                for f in (cells or ()))
     if european_walks or (walks is not None and ours):
         # Use only the drawable parts to replace inferred paths.

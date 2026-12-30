@@ -342,7 +342,7 @@ class PointObjectsStreamTest(unittest.TestCase):
         self.assertEqual(by_group["conifer"][6], 12.0)
         self.assertAlmostEqual(by_group["bench"][4], 1.5 * 180.0 / np.pi, delta=0.2)
         self.assertEqual(pointobjects.tile_rows(frame, 40, 40, elev, md=md), [])
-        self.assertEqual(pointobjects.key(md)[:3], ("pointobjects-stream", pointobjects.VERSION, "yandex-9"))
+        self.assertEqual(pointobjects.key(md)[:3], ("pointobjects-stream", pointobjects.VERSION, "2gis-2"))
 
     def test_stream_sight_fetches_plain_glb_once_and_caches_it(self):
         frame = geodesy.EnuFrame(LAT, LON)

@@ -1689,11 +1689,12 @@ class MapData:
         import osmtags
         if ident is _ASK:
             ident = self.osm_tags_build()
-        # Our map-data server's roads (yandexosm.py) already carry the class/oneway/width/lane tags the layer's
-        # kernels read; there are no Overture/OSM extras to append (and their "osm-busway-..." ids would sort before
-        # the server's "yandex:..." ids, which mapgeom.concat refuses). The layer is complete as it stands.
+        # Our map-data server's roads (yandexosm.py: 2GIS stream; old cache rows tagged "yandex") already carry the
+        # class/oneway/width/lane tags the layer's kernels read; there are no Overture/OSM extras to append (and
+        # their "osm-busway-..." ids would sort before the server's ids, which mapgeom.concat refuses). The layer is
+        # complete as it stands.
         src_ds = f.attrs.get("src_dataset") if len(f) else None
-        if src_ds is not None and bool(np.all(np.asarray(src_ds).astype(str) == "yandex")):
+        if src_ds is not None and bool(np.all(np.isin(np.asarray(src_ds).astype(str), ("2gis", "yandex")))):
             f.__dict__["_osm_built"] = ident
             return f, True, False
         deferred = False

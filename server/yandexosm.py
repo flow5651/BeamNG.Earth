@@ -8,8 +8,9 @@ serves its neutral, already-merged stream as OSM XML, one tile at a time:
 
     GET <BNE_MAP_SERVER>/tile/<z>/<x>/<y>.osm
 
-BNE_MAP_SERVER is the server's base, e.g. http://127.0.0.1:8787 (a plain base gets `/api/default`, the neutral
-stream the render itself sees; `BNE_YANDEX_ROADS` is still read as the old name). One cell's tile(s) are parsed
+BNE_MAP_SERVER is the server's base, e.g. http://127.0.0.1:8787/api/2gis (a plain base gets `/api/2gis`, the 2GIS
+provider of our server, so the map data is 2GIS and not the merged Yandex/OSM stream; `BNE_YANDEX_ROADS` is still read
+as the old name). One cell's tile(s) are parsed
 into the Features of the layers (LAYERS). The server's y is the ELLIPSOIDAL Mercator (EPSG:3395,
 beamng src/core/mercator.mjs), the mod's cell y the spherical one (mapcells): server_tiles() asks the rows over
 the cell's ground, not <cell.y> (a ~15-row / 20 km shift at the game's latitudes — the wrong row would give an
@@ -51,17 +52,17 @@ import mapgeom as mg
 
 
 def _base_from_env():
-    """The server's base from BNE_MAP_SERVER (legacy: BNE_YANDEX_ROADS). A bare base gets the neutral stream
-    `/api/default`, so the mod never picks a provider; an explicit `/api/<name>` is kept as given."""
+    """The server's base from BNE_MAP_SERVER (legacy: BNE_YANDEX_ROADS). A bare base gets the 2GIS provider
+    `/api/2gis` (the map data is 2GIS, not the merged Yandex/OSM stream); an explicit `/api/<name>` is kept as given."""
     raw = (os.environ.get("BNE_MAP_SERVER") or os.environ.get("BNE_YANDEX_ROADS") or "").strip().rstrip("/")
     if raw and "/api/" not in raw:
-        raw += "/api/default"
+        raw += "/api/2gis"
     return raw
 
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "yandex-9"        # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-2"          # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -70,32 +71,35 @@ RELEASE = "yandex-9"        # bump when the mapping below or the server's output
                             #    merged tile had dropped every building (and other detail), so cells fell
                             #    back to Overture);
                             # 9: area_type on land use ways and 3d_model/3d_rot/3d_scale/3d_spin point nodes
-                            #    (the area material groups and point objects stream in the tiles))
+                            #    (the area material groups and point objects stream in the tiles);
+                            # 10 (2gis-2): the stream is the server's 2GIS provider (/api/2gis), not the
+                            #    merged Yandex/OSM stream; buildings read z15 tiles (2GIS z14 has none);
+                            #    rows tag src_dataset "2gis" (no Overture/OSM fallback for roads/sidewalks))
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
 PROVENANCE = {
-    "id": "yandex:map-data",
-    "name": "The project's own map-data server (roads, buildings, water, land use)",
+    "id": "2gis:map-data",
+    "name": "The project's own 2GIS map-data stream (roads, buildings, water, land use)",
     "release": RELEASE,
-    "attribution": "© Yandex",
-    "licence": "Yandex Maps terms of use",
-    "url": BASE or "https://yandex.ru/maps",
+    "attribution": "© 2GIS",
+    "licence": "2GIS Terms of Use",
+    "url": BASE or "https://2gis.ru",
 }
 
 
 def provenance(features):
     """The provenance record of one layer's Features (overture.sources_provenance's shape). The `datasets` key is
     what mapdata._cell_collect merges on when several layers share the id — and the four layers here DO share it
-    (`yandex:map-data`), so a missing datasets would raise there and take the whole cell down (that is exactly how
+    (`2gis:map-data`), so a missing datasets would raise there and take the whole cell down (that is exactly how
     the map stopped loading when the bridge first ran for real)."""
     rec = dict(PROVENANCE)
-    rec["datasets"] = [{"dataset": "yandex", "license": PROVENANCE["licence"], "features": int(features)}]
+    rec["datasets"] = [{"dataset": "2gis", "license": PROVENANCE["licence"], "features": int(features)}]
     return rec
 
 # OSM highway values a road model's ways carry (research: core/convert/osm.mjs). earthd builds the drive classes
 # (roads.STYLE's motorway ... service) and, from this source only, the walkways (footway, path, steps, pedestrian:
-# roads.STYLE's footway/path/steps/pedestrian, _spec_inputs keeps them to src_dataset "yandex"). The rest (cycleway,
+# roads.STYLE's footway/path/steps/pedestrian, _spec_inputs keeps them to src_dataset "2gis"/legacy "yandex"). The rest (cycleway,
 # bridleway, ...) it passes through as their class, left out downstream as Overture's.
 HIGHWAYS = frozenset((
     "motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential",
@@ -208,7 +212,7 @@ def features(key, nodes, ways):
         "class": mg.text_column([r[1] for r in rows]),
         "subtype": mg.text_column(["road"] * n),
         "name": mg.text_column([r[0]["tags"].get("name") for r in rows]),
-        "src_dataset": mg.text_column(["yandex"] * n),
+        "src_dataset": mg.text_column(["2gis"] * n),
         "src_record": mg.text_column([str(r[0]["id"]) for r in rows]),
         "osm_highway": mg.text_column([r[0]["tags"].get("highway") for r in rows]),
         "osm_oneway": mg.text_column([r[0]["tags"].get("oneway") for r in rows]),
@@ -375,7 +379,7 @@ def building_features(key, nodes, ways):
         h = _num(t.get("height"))
         rows.append((_fid(w["id"]), ring, {
             "subtype": "building", "class": cls, "name": t.get("name"),
-            "src_dataset": "yandex", "src_record": str(w["id"]),
+            "src_dataset": "2gis", "src_record": str(w["id"]),
             "height": h, "min_height": _num(t.get("min_height")),
             "num_floors": _num(t.get("building:levels")),
             "num_floors_underground": _num(t.get("building:levels:underground")),
@@ -385,7 +389,7 @@ def building_features(key, nodes, ways):
             "roof_direction": _num(t.get("roof:direction")), "roof_orientation": t.get("roof:orientation"),
             "roof_material": t.get("roof:material"), "roof_color": t.get("roof:colour"),
             "facade_material": t.get("building:material"), "facade_color": t.get("building:colour"),
-            "height_src": "yandex" if h is not None else None,
+            "height_src": "2gis" if h is not None else None,
         }))
     return _polygon_features("buildings", key, rows, clip=False)
 
@@ -397,7 +401,7 @@ def water_features(key, nodes, ways):
         cls = str(t.get("water") or "water").strip().lower() or "water"
         rows.append((_fid(w["id"]), ring, {
             "subtype": "water", "class": cls, "name": t.get("name"),
-            "src_dataset": "yandex", "src_record": str(w["id"]), "level": _num(t.get("layer")),
+            "src_dataset": "2gis", "src_record": str(w["id"]), "level": _num(t.get("layer")),
             "is_salt": str(t.get("salt") or "").strip().lower() == "yes",
             "is_intermittent": str(t.get("intermittent") or "").strip().lower() in ("yes", "1", "true"),
             "tags": _tags_json(t),
@@ -413,7 +417,7 @@ def land_features(key, nodes, ways):
         cls, sub = _land_class(t)
         rows.append((_fid(w["id"]), ring, {
             "subtype": sub, "class": cls, "name": t.get("name"),
-            "src_dataset": "yandex", "src_record": str(w["id"]), "surface": t.get("surface"),
+            "src_dataset": "2gis", "src_record": str(w["id"]), "surface": t.get("surface"),
             "area_type": t.get("area_type"),
             "level": _num(t.get("layer")), "elevation": _num(t.get("ele")), "tags": _tags_json(t),
         }))
@@ -548,15 +552,17 @@ class Reader:
             self._tile_memo[tile] = got
         return got
 
-    def _parsed(self, key, kind):
+    def _parsed(self, key, kind, tiles=None, memo_key=None):
         """(nodes, ways, points) of the mod cell key: the server's tiles over it, their nodes merged and their ways
-        and tagged nodes kept once by id (a feature crossing a tile edge is in both tiles)."""
+        and tagged nodes kept once by id (a feature crossing a tile edge is in both tiles). tiles=None reads the
+        cell's own zoom (server_tiles); a finer tile set (point_tiles) passes its own memo_key."""
+        mk = key if memo_key is None else memo_key
         with self._memo_lock:
-            got = self._cell_memo.get(key)
+            got = self._cell_memo.get(mk)
         if got is not None:
             return got
         nodes, ways, points = {}, {}, {}
-        for tile in server_tiles(key):
+        for tile in (server_tiles(key) if tiles is None else tiles):
             n, ws, pts = self._parsed_tile(tile, kind)
             nodes.update(n)
             for w in ws:
@@ -568,7 +574,7 @@ class Reader:
         with self._memo_lock:
             if len(self._cell_memo) >= 128:
                 self._cell_memo.clear()
-            self._cell_memo[key] = got
+            self._cell_memo[mk] = got
         return got
 
     def points(self, key, kind="demand"):
@@ -602,11 +608,16 @@ class Reader:
         return out
 
     def query(self, key, layer="roads", kind="demand"):
-        """The cell's Features of one layer (mapdata._build_yandex)."""
+        """The cell's Features of one layer (mapdata._build_yandex). Buildings are read one zoom finer
+        (point_tiles, 2GIS z15): the 2GIS z14 source tiles carry no buildings, only low-zoom roads/areas/sights."""
         builder = _BUILDERS.get(layer)
         if builder is None:
             raise ValueError(f"yandexosm: no layer {layer!r}")
-        nodes, ways, _points = self._parsed(key, kind)
+        if layer == "buildings":
+            tiles = point_tiles(key)
+            nodes, ways, _points = self._parsed(key, kind, tiles=tiles, memo_key=(key, "buildings"))
+        else:
+            nodes, ways, _points = self._parsed(key, kind)
         return builder(key, nodes, ways)
 
 

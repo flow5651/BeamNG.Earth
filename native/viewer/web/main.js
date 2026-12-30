@@ -321,7 +321,7 @@ function layerOn(key, fallback) {
 const LAYERS = [
   ['layersWorld', 'Ground', 'Far tiles with imagery', () => world.layers.ground, true],
   ['layersWorld', 'Ground areas (earthd)', 'Raw 2GIS area tiles (fallback when the 2GIS scene ground is off)', () => world.layers.nearGround, false],
-  ['layersWorld', 'Roads and sidewalks (earthd)', 'Raw earthd road tiles (fallback when the 2GIS roads are off)', () => world.layers.roads, false],
+  ['layersWorld', 'Roads and sidewalks (earthd)', 'Raw earthd road tiles built from 2GIS map data (fallback when the scene roads are off)', () => world.layers.roads, false],
   ['layersWorld', 'Buildings, decks and point objects', 'Streamed 2GIS tiles and baked point-object models', () => world.layers.content, true],
   ['layersResearch', 'Roads and sidewalks (2GIS)', 'Raw ordinary 2GIS roads and markings from the server; intersections and widths are built by the mod', () => research.roads, true],
   ['layersResearch', 'Ground surfaces and parking (2GIS)', '2GIS lawns, pavers, asphalt, parking lots and playgrounds from the scene backend', () => research.ground, true],
