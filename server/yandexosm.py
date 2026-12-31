@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-3"          # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-6"          # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -76,7 +76,15 @@ RELEASE = "2gis-3"          # bump when the mapping below or the server's output
                             #    merged Yandex/OSM stream; buildings read z15 tiles (2GIS z14 has none);
                             #    rows tag src_dataset "2gis" (no Overture/OSM fallback for roads/sidewalks));
                             # 11 (2gis-3): the server's .osm stream skips the 2GIS Immersive_* park
-                            #    layers and roads/paths inside them (our scene overlay draws those).
+                            #    layers and roads/paths inside them (our scene overlay draws those);
+                            # 12 (2gis-4): at map zoom z14 the server takes those park polygons from
+                            #    z15 (2GIS has no Immersive_* layers at z14), so roads inside a park
+                            #    no longer leak into earthd's map cells;
+                            # 13 (2gis-5): Parking_area polygons inside a park are skipped too (the
+                            #    scene draws Immersive_park_polygon_road + its markings; earthd was
+                            #    adding a second amenity=parking asphalt with its own stalls);
+                            # 14 (2gis-6): Overture infrastructure parking inside a 2GIS park dropped by
+                            #    mapdata (its stalls/asphalt painted over the park's own).
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
@@ -488,6 +496,7 @@ class Reader:
         self.raw_dir, self.fetcher, self.base = raw_dir, fetcher, base.rstrip("/")
         self._tile_memo = {}
         self._cell_memo = {}
+        self._imm_memo = {}
         self._memo_lock = threading.Lock()
         self._down_until = 0.0
 
@@ -517,24 +526,41 @@ class Reader:
     def body(self, tile, kind="demand"):
         """A server tile's OSM XML: from disk, else one request. A tile with no features answers an empty <osm>,
         kept too (not asked again)."""
-        p = self.path(tile)
-        try:
-            with open(p, "rb") as f:
-                return f.read()
-        except FileNotFoundError:
-            pass
+        return self._disk_fetch(self.url(tile), self.path(tile), kind)
+
+    @staticmethod
+    def _read_cached(p):
+        """File p's bytes, or None when missing or briefly locked by another worker's replace (Windows)."""
+        for attempt in range(3):
+            try:
+                with open(p, "rb") as f:
+                    return f.read()
+            except FileNotFoundError:
+                return None
+            except PermissionError:
+                if attempt == 2:
+                    return None
+                time.sleep(0.02)
+        return None
+
+    def _disk_fetch(self, url, p, kind="demand"):
+        """A server response kept in file p (one request on a miss; the cooldown after a failed request). A cache
+        read/write race (Windows: another cell worker replacing p while we open it) never loses the fetched body."""
+        cached = self._read_cached(p)
+        if cached is not None:
+            return cached
         if self.fetcher is None:
             raise RuntimeError("yandexosm: no fetcher")
         if time.monotonic() < self._down_until:
             raise RuntimeError("yandexosm: the server is down (cooling down after a failed request)")
         try:
-            body = self.fetcher.get(self.url(tile), kind=kind).body
+            body = self.fetcher.get(url, kind=kind).body
         except Exception:
             self._down_until = time.monotonic() + self.DOWN_S
             raise
         tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
-        os.makedirs(os.path.dirname(p), exist_ok=True)
         try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(tmp, "wb") as f:
                 f.write(body)
             try:
@@ -543,17 +569,59 @@ class Reader:
                 # Windows: on a cold cache several cell workers ask for the same tile at once, and one of
                 # them is reading p while another replaces it (WinError 5). The tile we fetched is still
                 # valid: use it, and keep p if someone already published a copy.
-                try:
-                    with open(p, "rb") as f:
-                        return f.read()
-                except FileNotFoundError:
-                    return body
+                cached = self._read_cached(p)
+                return body if cached is None else cached
             return body
+        except OSError:
+            return body        # (cache write refused: the fetched body is still good)
         finally:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+
+    def immersive_url(self, tile):
+        z, x, y = tile
+        return f"{self.base}/tile/{z}/{x}/{y}.immersive.json"
+
+    def immersive_path(self, tile):
+        z, x, y = tile
+        return os.path.join(self.raw_dir, self.DIR, f"v{RELEASE}", "immersive", str(z), str(x), f"{y}.json")
+
+    def immersive_polygons(self, key, kind="demand"):
+        """The 2GIS Immersive_* park polygons of the mod cell key: [{"outer": (n, 2) lon,lat, "holes": [...],
+        "bbox": [x0, y0, x1, y1]}]. The map-data server serves them per tile (on z14 they are taken from z15: the
+        2GIS tiles of the cell's own zoom have no Immersive_* layers). They are not map features: mapdata uses
+        them only to keep other sources' overlays (Overture infrastructure parking lots and their stall paint)
+        out of the park the scene backend draws. Raises on a server failure (the caller logs and skips filtering)."""
+        with self._memo_lock:
+            got = self._imm_memo.get(key)
+        if got is not None:
+            return got
+        out = []
+        for tile in server_tiles(key):
+            body = self._disk_fetch(self.immersive_url(tile), self.immersive_path(tile), kind)
+            doc = json.loads(body.decode("utf-8"))
+            for f in doc.get("features") or ():
+                p = f.get("properties") or {}
+                if not str(p.get("layer") or "").strip().lower().startswith("immersive_"):
+                    continue
+                g = f.get("geometry") or {}
+                polys = ([g["coordinates"]] if g.get("type") == "Polygon"
+                         else g.get("coordinates") if g.get("type") == "MultiPolygon" else [])
+                for poly in polys or ():
+                    if not poly or len(poly[0]) < 3:
+                        continue
+                    outer = np.asarray(poly[0], np.float64)
+                    holes = [np.asarray(h, np.float64) for h in poly[1:] if len(h) >= 3]
+                    out.append({"outer": outer, "holes": holes,
+                                "bbox": [float(outer[:, 0].min()), float(outer[:, 1].min()),
+                                         float(outer[:, 0].max()), float(outer[:, 1].max())]})
+        with self._memo_lock:
+            if len(self._imm_memo) >= 128:
+                self._imm_memo.clear()
+            self._imm_memo[key] = out
+        return out
 
     def _parsed_tile(self, tile, kind):
         """(nodes, ways, points) of one server tile, parsed once and kept in memory (the tile serves every layer,

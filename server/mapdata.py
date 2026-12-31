@@ -141,7 +141,10 @@ VERSION = 2                     # pipeline version: bump when what a cell's laye
 # keyed by the Overture release alone). That build is in versions() ("osmtags"), so in every key made of the joined
 # roads (plans, cell facts, road tiles, the decoded roads' cache); the old files, with their own week's tags, are
 # fetched again once.
-LAYER_VERSIONS = {"roads": 10}
+# infrastructure 1: Overture parking lots inside a 2GIS Immersive_* park are dropped in _build (the park and
+# our scene backend draw their own parking/asphalt there; earthd was adding Overture's lot and stall paint
+# over it); the layer folder moves so cells cached before the filter are fetched again.
+LAYER_VERSIONS = {"roads": 10, "infrastructure": 1}
 # The decoded layers that carry the stamp of the file they were read from (MapData.layer_stamp_of): what genground's sun
 # fits kept on disk are made from (the stamp of the layer read, not of the file now: a layer kept in memory may be older)
 STAMPED_LAYERS = ("buildings", "canopy")
@@ -582,7 +585,8 @@ def _lane_context_whole(f):
     return d.get("_bnge_fallback") is None and (h is None or h[0] is None)
 
 
-_fell = threading.local()      # (.on: this thread's _build found the tiles failed and fell back to the parquet files)
+_fell = threading.local()      # (.on: this thread's _build found the tiles failed and fell back to the parquet files;
+                               #  .standin: it kept unfiltered Overture parking while the park polygons were unreachable)
 
 
 def _resident(arrays):
@@ -620,6 +624,75 @@ def _keeps(e):
     the host has no data there), not a refusal that passes (the limiter, a budget, a policy, a circuit open, a rate
     limit, a timeout or a server error: DEFERRED and the other fetch errors), nor anything else?"""
     return isinstance(e, (netfetch.Offline, netfetch.NotFound))
+
+
+def _point_in_ring(x, y, ring):
+    """Ray-casting point-in-ring for lon/lat arrays (ring (n, 2), open or closed)."""
+    x0 = ring[:, 0]
+    y0 = ring[:, 1]
+    x1 = np.roll(x0, -1)
+    y1 = np.roll(y0, -1)
+    cond = (y0 > y) != (y1 > y)
+    if not cond.any():
+        return False
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xin = (x1 - x0) * (y - y0) / (y1 - y0) + x0
+    return bool(np.count_nonzero(cond & (x < xin)) & 1)
+
+
+def _point_in_parks(x, y, parks):
+    """Is the lon/lat point inside any of the 2GIS Immersive_* park polygons (outer ring, minus holes)?"""
+    for p in parks:
+        b = p["bbox"]
+        if x < b[0] or x > b[2] or y < b[1] or y > b[3]:
+            continue
+        if not _point_in_ring(x, y, p["outer"]):
+            continue
+        if any(_point_in_ring(x, y, h) for h in p["holes"]):
+            continue
+        return True
+    return False
+
+
+def _without_features(f, keep):
+    """A copy of the mapgeom.Features f keeping only the features where keep (bool, len(f)) is True."""
+    keep = np.asarray(keep, bool)
+    if keep.all():
+        return f
+    n = len(f)
+    part_counts = np.diff(np.asarray(f.part_off, np.int64))
+    keep_part = np.repeat(keep, part_counts)
+    ring_counts = np.diff(np.asarray(f.ring_off, np.int64))
+    part_of_ring = np.repeat(np.arange(len(ring_counts), dtype=np.int64), ring_counts)
+    keep_ring = keep_part[part_of_ring] if len(part_of_ring) else np.zeros(0, bool)
+    coord_counts = np.diff(np.asarray(f.coord_off, np.int64))
+    ring_of_coord = np.repeat(np.arange(len(coord_counts), dtype=np.int64), coord_counts)
+    keep_coord = keep_ring[ring_of_coord] if len(ring_of_coord) else np.zeros(0, bool)
+
+    def _off(counts):
+        out = np.zeros(len(counts) + 1, np.int64)
+        np.cumsum(counts, out=out[1:])
+        return out
+
+    lonlat = np.asarray(f.lonlat)[keep_coord]
+    en = None if f.en is None else np.asarray(f.en)[keep_coord]
+    own = None if f.own is None else np.asarray(f.own)[keep]
+    clipped = None if f.clipped is None else np.asarray(f.clipped)[keep]
+    attrs = {k: np.asarray(v)[keep] for k, v in f.attrs.items()}
+    new_idx = np.full(n, -1, np.int64)
+    new_idx[keep] = np.arange(int(keep.sum()), dtype=np.int64)
+    rules = {}
+    for name, r in f.rules.items():
+        feat = np.asarray(r.feature, np.int64)
+        inside = (feat >= 0) & (feat < n)
+        row = inside.copy()
+        row[inside] &= keep[feat[inside]]
+        new_feats = new_idx[feat[row]]
+        rules[name] = mapgeom.RuleTable(new_feats.astype(np.int32), np.asarray(r.value)[row],
+                                        np.asarray(r.start)[row], np.asarray(r.end)[row])
+    return mapgeom.Features(f.layer, np.asarray(f.ids)[keep], np.asarray(f.kind)[keep],
+                            _off(part_counts[keep]), _off(ring_counts[keep_part]), _off(coord_counts[keep_ring]),
+                            lonlat, en, own, clipped, attrs, rules)
 
 
 def _fresh(arrays, since):
@@ -1257,10 +1330,16 @@ class MapData:
 
     def path(self, key, layer, parquet=False):
         """The cell layer's file. A layer from Overture's tiles has a folder of its own (overture-pmt<FORMAT>): the
-        parquet cells (parquet=True: where the parquet path keeps them) are never read for it, nor written over."""
+        parquet cells (parquet=True: where the parquet path keeps them) are never read for it, nor written over.
+        The map-data server's temporary Overture+OSM stand-ins (the server was down: _build_yandex) have a folder of
+        their own too, so the server's cells are asked again once it is back and never polluted by them."""
         source, release = _source(layer, self.release)
         if not parquet and source == "overture" and MapData._pmt(self, layer):
             source = f"overture-pmt{pmtiles.FORMAT}"
+        if parquet and source == "yandex":
+            source = "yandex-standin"
+        if parquet and source == "overture" and layer == "infrastructure":
+            source = "overture-standin"      # (Overture parking unfiltered while the park polygons were unreachable)
         lv = LAYER_VERSIONS.get(layer)
         name = layer if lv is None else f"{layer}.{lv}"
         return os.path.join(self.cache_dir, "mapdata", f"v{VERSION}", source, release, name,
@@ -1392,13 +1471,59 @@ class MapData:
         _savez_deflated(tmp, arrays, STORE_LEVEL)
         staging.replace_cached(tmp, path)
 
+    def _drop_overture_parking_in_parks(self, key, feats, kind):
+        """(feats, ok): Overture infrastructure parking lots that lie inside a 2GIS Immersive_* park, removed; the
+        park (and our scene backend) draws its own parking/asphalt there, and earthd was adding Overture's lot
+        asphalt and stall paint (parking.py, surface.paint_lots) over it. ok=False when the park polygons could
+        not be fetched (the server is down): the features are kept for now and the caller treats the cell as a
+        temporary stand-in, not the filtered cache entry."""
+        if feats is None or len(feats) == 0:
+            return feats, True
+        cls = feats.attrs.get("class")
+        if cls is None:
+            return feats, True
+        sel = np.isin(np.asarray(cls).astype(str), ("parking", "parking_space"))
+        if not sel.any():
+            return feats, True
+        try:
+            parks = self.yandexosm.immersive_polygons(key, kind)
+        except Exception as e:
+            log.warning("mapdata %s %s: 2GIS immersive parks unavailable (%s: %s): Overture parking kept",
+                        key, "infrastructure", type(e).__name__, e)
+            return feats, False
+        if not parks:
+            return feats, True
+        drop = np.zeros(len(feats), bool)
+        for i in np.flatnonzero(sel):
+            parts = feats.parts(i)
+            hit = total = 0
+            for part in parts:
+                if not part or len(part[0]) == 0:
+                    continue
+                ring = np.asarray(part[0], np.float64)
+                if len(ring) < 2:
+                    continue
+                a, b = ring[:-1], ring[1:]
+                for t in (0.25, 0.5, 0.75):
+                    pts = a + (b - a) * t
+                    for x, y in pts:
+                        total += 1
+                        if _point_in_parks(float(x), float(y), parks):
+                            hit += 1
+            drop[i] = total > 0 and hit / total >= 0.5
+        if not drop.any():
+            return feats, True
+        return _without_features(feats, ~drop), True
+
     def _build(self, key, layer, kind):
         """(content arrays, provenance record or None) of one layer, from the sources (or their CIP cell: the same
         arrays)."""
+        yandex_failed = False
         if layer in _YANDEX_LAYERS and getattr(self, "yandexosm", None) is not None:
             got = self._build_yandex(key, layer, kind)
             if got is not None:
                 return got
+            yandex_failed = bool(getattr(_fell, "yandex_failed", False))
             # our server has no feature of this layer in this cell: Overture + OSM supplement it ("догружать по тайлам")
         if getattr(self, "cip", None) is not None and _cip_layer(layer):
             got = cip.layer_arrays(self.cip, key, self.layer_name(layer), kind)
@@ -1436,11 +1561,18 @@ class MapData:
                         osm.cancel()
                     got["_fallback"] = np.array(True)
                     return got
+            if yandex_failed and kind != "predownload":
+                revisit.fault()
             if feats is None and fell is None and not self._pmt(layer) and getattr(self, "bnwt", None) is not None \
                     and layer in bnwt.LAYERS:
                 feats, sources = self._bnwt_query(layer, key, kind, "parquet")
             if feats is None:
                 feats, sources = self.overture.query(layer, key, kind)
+            if layer == "infrastructure" and getattr(self, "yandexosm", None) is not None:
+                feats, parks_ok = self._drop_overture_parking_in_parks(key, feats, kind)
+                if not parks_ok:
+                    yandex_failed = True
+                    _fell.standin = True
             ox, oy = mapcells.owner(feats.attrs.get("cx", np.zeros(0)), feats.attrs.get("cy", np.zeros(0)), key.z)
             feats.own = (ox == key.x) & (oy == key.y)
             if feats.clipped is not None:
@@ -1451,7 +1583,7 @@ class MapData:
             prov = overture.sources_provenance(THEME_OF[layer], self.release, sources) if len(feats) else None
             if prov is not None and self._pmt(layer):
                 prov["format"] = "parquet" if fell is not None else "pmtiles"
-            if fell is not None:
+            if fell is not None or yandex_failed:
                 arrays["_fallback"] = np.array(True)
         elif layer == "landcover":
             r = self.rasters.worldcover(key, kind)
@@ -1472,10 +1604,12 @@ class MapData:
         Features. No Overture and no OSM tags: the tile already carries the class/height/oneway/width the layer's
         kernels read. None when the cell's tile has no feature of this layer (the Overture/OSM path supplements it)."""
         import yandexosm
+        _fell.yandex_failed = False
         try:
             feats = self.yandexosm.query(key, layer, kind)
-        except Exception as e:      # (our server down / unreachable: the Overture + OSM path keeps the world loading)
-            log.warning("mapdata %s %s: our map-data server failed (%s: %s): from Overture + OSM",
+        except Exception as e:      # (our server down / unreachable: the Overture + OSM stand-in keeps the world loading)
+            _fell.yandex_failed = True
+            log.warning("mapdata %s %s: our map-data server failed (%s: %s): temporary Overture + OSM stand-in",
                         key, layer, type(e).__name__, e)
             return None
         if len(feats) == 0:
@@ -1919,6 +2053,7 @@ class MapData:
                 if got is not None:
                     return got, False
                 _fell.on = False
+                _fell.standin = False
                 try:
                     arrays = self._build(key, layer, kind)
                 except Exception as e:
@@ -1928,6 +2063,7 @@ class MapData:
                     raise
                 finally:
                     fell, _fell.on = _fell.on, False
+                    standin, _fell.standin = getattr(_fell, "standin", False), False
                 if arrays.pop("_fallback", None) is not None:
                     # (the tiles failed: the parquet cell, kept with the parquet ones; asked of the tiles again next
                     # time it is not in memory and STAND_IN_S has passed)
@@ -1935,7 +2071,8 @@ class MapData:
                     if not os.path.exists(ppath):
                         self._store(ppath, arrays)
                     got = StandIn(self._mirrored(key, layer, ppath, arrays))
-                    since = self._stand_in_put(path, got, None, kind) if fell and kind in _FALLBACK_KINDS else None
+                    since = (self._stand_in_put(path, got, None, kind)
+                             if (fell or standin) and kind in _FALLBACK_KINDS else None)
                     if since is not None:
                         return _fresh(got, since), False    # (the kept arrays never handed out: no caller changes them)
                     return got, False

@@ -5,6 +5,7 @@ class/subtype/height mapping, the stable ids across tiles, the per-cell disk cac
 
     python3 -m unittest server.tests.test_yandexosm
 """
+import json
 import os
 import sys
 import tempfile
@@ -12,6 +13,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np  # noqa: E402
 
 import mapcells  # noqa: E402
 import mapdata  # noqa: E402
@@ -269,6 +272,143 @@ class SourceSwitchTest(unittest.TestCase):
             self.assertEqual(mapdata._source("landcover", "rel"), ("worldcover", maprasters.WORLDCOVER_RELEASE))
         finally:
             yr.ON = old
+
+    def test_a_server_failure_stand_in_has_its_own_folder(self):
+        # The Overture + OSM stand-in built while our map-data server is down must not overwrite the server's
+        # cell (its roads inside Immersive_* parks are filtered by the server; Overture's are not).
+        old = yr.ON
+        try:
+            yr.ON = True
+            md = mapdata.MapData.__new__(mapdata.MapData)
+            md.cache_dir = os.path.join(tempfile.gettempdir(), "bnge-test-cache")
+            md.release = "rel"
+            real = md.path(KEY, "roads")
+            stand_in = md.path(KEY, "roads", parquet=True)
+            self.assertNotEqual(real, stand_in)
+            self.assertIn(os.sep + "yandex" + os.sep, real)
+            self.assertIn("yandex-standin", stand_in)
+            # Overture infrastructure kept unfiltered while the park polygons are unreachable has its own too
+            self.assertNotEqual(md.path(KEY, "infrastructure"), md.path(KEY, "infrastructure", parquet=True))
+            self.assertIn("overture-standin", md.path(KEY, "infrastructure", parquet=True))
+        finally:
+            yr.ON = old
+
+
+class ImmersiveParkTest(unittest.TestCase):
+    def test_immersive_polygons_are_fetched_cached_and_parsed(self):
+        tiles = yr.server_tiles(KEY)
+        park = {"type": "Feature",
+                "properties": {"layer": "Immersive_park_polygon_road", "kind": "ground"},
+                "geometry": {"type": "Polygon", "coordinates": [
+                    [[56.0, 53.0], [56.02, 53.0], [56.02, 53.02], [56.0, 53.02], [56.0, 53.0]],
+                    [[56.005, 53.005], [56.01, 53.005], [56.01, 53.01], [56.005, 53.01], [56.005, 53.005]],
+                ]}}
+        multi = {"type": "Feature",
+                 "properties": {"layer": "Immersive_park_polygon_pedestrian_stone", "kind": "park"},
+                 "geometry": {"type": "MultiPolygon", "coordinates": [
+                     [[[56.03, 53.0], [56.04, 53.0], [56.04, 53.01], [56.03, 53.01], [56.03, 53.0]]],
+                     [[[56.05, 53.0], [56.06, 53.0], [56.06, 53.01], [56.05, 53.01], [56.05, 53.0]]],
+                 ]}}
+        other = {"type": "Feature", "properties": {"layer": "Parking_area", "kind": "parking"},
+                 "geometry": park["geometry"]}
+
+        class Fetcher:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, kind="demand"):
+                self.calls.append(url)
+                feats = [park, multi, other] if len(self.calls) == 1 else []
+                body = json.dumps({"type": "FeatureCollection", "features": feats}).encode("utf-8")
+                return netfetch.Response(200, body)
+
+        with tempfile.TemporaryDirectory() as d:
+            fetcher = Fetcher()
+            r = yr.Reader(d, fetcher, "http://127.0.0.1:8787/api/2gis")
+            got = r.immersive_polygons(KEY)
+            self.assertEqual(len(got), 3)                      # the Parking_area feature is not a park
+            self.assertEqual(fetcher.calls, [r.immersive_url(t) for t in tiles])
+            self.assertTrue(all(u.endswith(".immersive.json") for u in fetcher.calls))
+            outer = got[0]["outer"]
+            self.assertEqual(tuple(outer[0]), (56.0, 53.0))
+            self.assertEqual(got[0]["bbox"], [56.0, 53.0, 56.02, 53.02])
+            self.assertEqual(len(got[0]["holes"]), 1)
+            self.assertEqual(got[0]["holes"][0][0].tolist(), [56.005, 53.005])
+            self.assertEqual(got[2]["bbox"], [56.05, 53.0, 56.06, 53.01])
+            # the second query is served from memory; every tile was kept on disk
+            self.assertEqual(len(r.immersive_polygons(KEY)), 3)
+            self.assertEqual(len(fetcher.calls), len(tiles))
+            for t in tiles:
+                self.assertTrue(os.path.isfile(r.immersive_path(t)))
+
+
+class OvertureParkingFilterTest(unittest.TestCase):
+    @staticmethod
+    def _rect(x0, y0, x1, y1):
+        return np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]], np.float64)
+
+    def _features(self, ids, classes, rings):
+        n = len(ids)
+        coord_off = np.zeros(n + 1, np.int64)
+        pos = 0
+        for i, r in enumerate(rings):
+            coord_off[i] = pos
+            pos += len(r)
+        coord_off[n] = pos
+        lonlat = np.concatenate(rings, axis=0)
+        nn = np.arange(n + 1, dtype=np.int64)
+        cx = np.array([r[:, 0].mean() for r in rings])
+        cy = np.array([r[:, 1].mean() for r in rings])
+        rules = {"surface": mg.RuleTable(np.array([0, 3], np.int32), np.array(["asphalt", "grass"]),
+                                         np.array([0.0, 0.0], np.float32), np.array([1.0, 1.0], np.float32))}
+        return mg.Features("infrastructure", np.asarray(ids), np.full(n, mg.POLYGON, np.uint8),
+                           nn, nn, coord_off, lonlat, None, None, None,
+                           {"class": np.asarray(classes), "cx": cx, "cy": cy}, rules)
+
+    def test_parking_inside_a_2gis_park_is_dropped(self):
+        park_outer = self._rect(56.0, 53.0, 56.01, 53.01)
+        parks = [{"outer": park_outer, "holes": [], "bbox": [56.0, 53.0, 56.01, 53.01]}]
+        rings = [
+            self._rect(56.002, 53.002, 56.008, 53.008),       # 0: parking fully inside the park
+            self._rect(56.020, 53.002, 56.030, 53.008),       # 1: parking well outside
+            self._rect(56.000, 53.002, 56.013, 53.008),       # 2: parking_space mostly inside (9/12 samples)
+            self._rect(56.005, 53.002, 56.020, 53.008),       # 3: parking mostly outside (5/12 samples)
+            self._rect(56.002, 53.002, 56.008, 53.008),       # 4: a building inside the park stays
+            self._rect(56.002, 53.002, 56.008, 53.008),       # 5: parking in a park hole stays
+        ]
+        feats = self._features(["a", "b", "c", "d", "e", "f"],
+                               ["parking", "parking", "parking_space", "parking", "building", "parking"],
+                               rings)
+        hole = [{"outer": park_outer, "holes": [self._rect(56.001, 53.001, 56.009, 53.009)],
+                 "bbox": [56.0, 53.0, 56.01, 53.01]}]
+        md = mapdata.MapData.__new__(mapdata.MapData)
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": parks})()
+        out, ok = md._drop_overture_parking_in_parks(KEY, feats, "demand")
+        self.assertTrue(ok)
+        self.assertEqual(out.ids.tolist(), ["b", "d", "e"])
+        self.assertEqual(out.attrs["class"].tolist(), ["parking", "parking", "building"])
+        self.assertEqual(out.coord_off[-1], len(out.lonlat))
+        # rules follow their features: feature 0 is gone, feature 3 became feature 1
+        self.assertEqual(out.rules["surface"].feature.tolist(), [1])
+        self.assertEqual(out.rules["surface"].value.tolist(), ["grass"])
+        # parking inside a park hole is not in the park
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": hole})()
+        kept, ok = md._drop_overture_parking_in_parks(KEY, feats, "demand")
+        self.assertTrue(ok)
+        self.assertIn("a", kept.ids.tolist())
+
+    def test_unavailable_parks_keep_the_features(self):
+        feats = self._features(["a"], ["parking"],
+                               [self._rect(56.002, 53.002, 56.008, 53.008)])
+        md = mapdata.MapData.__new__(mapdata.MapData)
+
+        def boom(key, kind="demand"):
+            raise RuntimeError("server down")
+
+        md.yandexosm = type("Y", (), {"immersive_polygons": staticmethod(boom)})()
+        out, ok = md._drop_overture_parking_in_parks(KEY, feats, "demand")
+        self.assertFalse(ok)                                  # temporary stand-in, not the filtered cell cache
+        self.assertEqual(out.ids.tolist(), ["a"])
 
 
 class MissingNodeTest(unittest.TestCase):
