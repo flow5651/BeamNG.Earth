@@ -248,10 +248,12 @@ local lateN = 0            -- LATE_CELL_M cell ("gx_gy" -> { x0, y0 }); lateN: h
 local farDeletes = {}      -- ids of colliders dropped far from the car or behind it (updateCollideRange): their deletion
                            -- waits for any later rebuild (deletesDirty), never a prompt one
 local CUSTOM_MATERIALS_PATH = '/levels/beamng_earth/art/shapes/beamngEarth/three_dmr.materials.json'
+local CUSTOM_BLINK_PATH = '/levels/beamng_earth/art/shapes/beamngEarth/three_dmr.blink.json'   -- (three_dmr.py BLINK_FILE)
 local customMaterialsNeverLoaded = {}   -- sentinel: matches no readFile() result, so the very first spawnCustom always loads
 local customMaterialsContent = customMaterialsNeverLoaded   -- three_dmr.materials.json (3dmr custom meshes): its
     -- own text as of the last load, re-loaded whenever it changes - the server keeps appending materials for
     -- models baked later in the same session (another location, same game run), which a load-once flag missed
+local customBlinkContent = customMaterialsNeverLoaded   -- three_dmr.blink.json (blink metadata: nightlights.lua plays it)
 
 local parked = {}          -- walkQ entries of colliders whose tile is not near enough yet
 local sinceCollideCheck = stopwatch.new()
@@ -949,6 +951,20 @@ local function spawnCustom(key, shape, pos, rot, col)
     customMaterialsContent = content
     local ok, err = pcall(loadJsonMaterialsFile, CUSTOM_MATERIALS_PATH)
     if not ok then log('E', 'beamngEarth', 'roads: three_dmr materials load failed: ' .. tostring(err)) end
+  end
+  -- the custom materials' blink metadata (brand_fascia's dot groups): handed to nightlights.lua, which toggles
+  -- each group's emissiveFactor/emissiveIntensityNits; reloaded only when the server rewrote the file
+  local blinkContent = readFile(CUSTOM_BLINK_PATH)
+  if blinkContent ~= customBlinkContent then
+    customBlinkContent = blinkContent
+    local ok, data = pcall(jsonDecode, blinkContent or '')
+    if ok and type(data) == 'table' then
+      require('beamngEarth/nightlights').setBlink(data)
+    elseif blinkContent and blinkContent ~= '' then
+      log('E', 'beamngEarth', 'roads: three_dmr blink load failed: ' .. tostring(data))
+    else
+      require('beamngEarth/nightlights').setBlink(nil)
+    end
   end
   -- a "_deck" shape (an invisible collision-only plate: cdae collision_only) needs collisionType
   -- 'Collision Mesh', not 'Visible Mesh Final' (which would collide with a drawn detail it has none of)

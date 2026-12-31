@@ -591,14 +591,20 @@ def _tex_to_png(tex, ext):
     return buf.getvalue()
 
 
-def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds):
-    """[(material, texture name or None, factor, has_alpha, alpha_cutoff, double_sided)]
-    of one threedmr.write_model section result (single- or multi-material)."""
+def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds,
+                     emissives=None, extras=None):
+    """[(material, texture name or None, factor, has_alpha, alpha_cutoff, double_sided, emissive, extras)]
+    of one threedmr.write_model section result (single- or multi-material); emissives/extras are the slots'
+    MaterialSlot attributes (None when not given or plain 6-tuple slots)."""
+    if emissives is None:
+        emissives = [None] * len(factors)
+    if extras is None:
+        extras = [None] * len(factors)
     if "materials" in sec_res:
         return list(zip(sec_res["materials"], sec_res["textures"], factors, sec_res["has_alpha"],
-                        sec_res["alpha_cutoff"], double_sideds))
+                        sec_res["alpha_cutoff"], double_sideds, emissives, extras))
     return [(sec_res["material"], sec_res.get("texture"), factors[0], sec_res["has_alpha"],
-             sec_res["alpha_cutoff"], double_sideds[0])]
+             sec_res["alpha_cutoff"], double_sideds[0], emissives[0], extras[0])]
 
 
 def _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, glb_path, model, cid, yaw, scale):
@@ -643,6 +649,8 @@ def _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, glb_path, model, cid,
     has_alphas = [t[3] for t in textures]
     alpha_cutoffs = [t[4] for t in textures]
     double_sideds = [bool(t[5]) if len(t) > 5 else True for t in textures]
+    emissives = [getattr(t, "emissive", None) for t in textures]
+    slot_extras = [getattr(t, "extras", None) for t in textures]
     if len(pngs) == 1:
         res = threedmr.write_model(out_dir, cid, pos, tris, uvs, nrm, pngs[0], 0.0,
                                    has_alpha=has_alphas[0], alpha_cutoff=alpha_cutoffs[0],
@@ -654,12 +662,14 @@ def _bake_sight(out_dir, cache_dir, user_dir, tex_vfs_dir, glb_path, model, cid,
     sections = res.get("sections", [res])
     viewer_mats = []
     for sec in sections:
-        for material, tex_name, factor, has_alpha, alpha_cutoff, double_sided in _section_mat_tex(
-                sec, factors, has_alphas, alpha_cutoffs, double_sideds):
+        for (material, tex_name, factor, has_alpha, alpha_cutoff, double_sided,
+             emissive, extras) in _section_mat_tex(
+                sec, factors, has_alphas, alpha_cutoffs, double_sideds, emissives, slot_extras):
             texture_vfs = f"{tex_vfs_dir}/{tex_name}" if tex_name else None
             threedmr.update_materials(user_dir, material, texture_vfs, factor, has_alpha, alpha_cutoff,
-                                      double_sided=double_sided)
-            viewer_mats.append((material, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided))
+                                      double_sided=double_sided, emissive=emissive, extras=extras)
+            viewer_mats.append((material, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided,
+                                emissive, extras))
     threedmr.write_viewer_materials(cache_dir, viewer_mats)
     _baked[(out_dir, cid)] = [sec["shape"] for sec in sections]
     log.info("point object %s: baked %s (%d section(s))", model, res["shape"], len(sections))

@@ -2168,6 +2168,46 @@ class CustomModelSuppressionTest(unittest.TestCase):
         self.assertEqual(viewer["threedmr_8_s1_0"]["Stages"][0]["colorMap"],
                          "/temp/beamngEarth/threedmr_cache/threedmr_8_s1_0.png")
 
+    def test_emissive_and_blink_slot_meta_reach_materials_and_viewer(self):
+        # MaterialSlot's .emissive/.extras (brand fascia bulbs) must reach both update_materials (the mod's
+        # PBR emissive material + blink side-file) and the viewer's own materials copy
+        custom = [{"id": 77, "xy": (10.0, 10.0)}]
+        ground = lambda la, lo: np.zeros(np.shape(la))
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        emissive = {"factor": [1.0, 0.5, 0.25], "strength": 1.0, "base_color": [0.9, 0.8, 0.7],
+                    "metallic": 0.2, "roughness": 0.4, "texture": False}
+        extras = {"blink": {"mode": "random", "group": 0, "groups": 6, "hz": 6.5, "duty": 0.5, "seed": 23}}
+
+        def gltf_mesh(glb, model_id=None):
+            pos = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 1.0]])
+            slot = threedmr.MaterialSlot((None, None, (0.8, 0.7, 0.6), False, None, False),
+                                         emissive=emissive, extras=extras)
+            return (pos, np.zeros((3, 2)), np.array([[0, 1, 2]]), None, [slot], np.zeros(1, np.int64))
+
+        calls = []
+        write_result = {"shape": "threedmr_77.cdae", "texture": None, "material": "threedmr_77",
+                        "has_alpha": False, "alpha_cutoff": None}
+        with mock.patch("threedmr.fetch_model", return_value=b"glb"), \
+             mock.patch("threedmr.gltf_mesh", side_effect=gltf_mesh), \
+             mock.patch("threedmr.write_model", return_value=write_result), \
+             mock.patch("threedmr.update_materials",
+                        side_effect=lambda *a, **k: calls.append((a, k))):
+            bld._custom_tile_entries(self.f, custom, ground, os.path.join(root, "s1"), "/temp/beamngEarth/s1")
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(kwargs.get("emissive"), emissive)
+        self.assertEqual(kwargs.get("extras"), extras)
+        with open(os.path.join(root, "threedmr_cache", threedmr.MATERIALS_FILE)) as f:
+            viewer = json.load(f)
+        entry = viewer[args[1]]
+        self.assertEqual(entry["version"], 1.5)
+        self.assertEqual(entry["Stages"][0]["emissiveFactor"], [1.0, 0.5, 0.25])
+        with open(os.path.join(root, "threedmr_cache", threedmr.BLINK_FILE)) as f:
+            blink = json.load(f)
+        self.assertEqual(blink["materials"][args[1]]["groups"], 6)
+        self.assertEqual(blink["materials"][args[1]]["nits"], threedmr.EMISSIVE_NITS)
+
     def test_override_yaw_forces_rotation_without_osm_lookup(self):
         # id 22 (Dragon Bridge)'s POSITION_OVERRIDES entry carries a forced yaw - _custom_tile_entries must
         # use it as-is and never call osm_yaw's OSM lookup at all (temporarily overridden to a non-zero yaw

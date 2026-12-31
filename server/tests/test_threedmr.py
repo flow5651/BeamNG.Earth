@@ -786,6 +786,67 @@ class BaseColorFactorTest(unittest.TestCase):
         self.assertIsNone(textures[0][2])
 
 
+class MaterialSlotMetaTest(unittest.TestCase):
+    """gltf_mesh's MaterialSlot: still a 6-tuple, plus the glTF material's emissive/PBR info (.emissive) and
+    its own extras (.extras: brand_fascia's blink metadata) for the engine's PBR emissive material and the
+    blink side-file."""
+
+    def _one_material_mesh(self, material):
+        gltf, bin_bytes = _tri_mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+        gltf["meshes"][0]["primitives"][0]["material"] = 0
+        gltf["materials"] = [material]
+        return _glb(gltf, bin_bytes)
+
+    def test_emissive_and_blink_extras_ride_on_the_slot(self):
+        blink = {"mode": "random", "group": 2, "groups": 6, "hz": 6.5, "duty": 0.5, "seed": 23}
+        glb = self._one_material_mesh({
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.8, 0.7, 1], "metallicFactor": 0.2, "roughnessFactor": 0.4,
+            },
+            "emissiveFactor": [1.0, 0.5, 0.25],
+            "extras": {"blink": blink},
+        })
+        _pos, _uvs, _tris, _normals, textures, _tm = threedmr.gltf_mesh(glb)
+        slot = textures[0]
+        self.assertIsInstance(slot, threedmr.MaterialSlot)
+        # still unpacks as the old 6-tuple (and indexes/slices like one)
+        data, ext, factor, has_alpha, alpha_cutoff, double_sided = slot
+        self.assertIsNone(data)
+        self.assertIsNone(ext)
+        self.assertFalse(has_alpha)
+        self.assertIsNone(alpha_cutoff)
+        self.assertIsNotNone(factor)
+        self.assertEqual(len(slot), 6)
+        self.assertEqual(slot.extras, {"blink": blink})
+        em = slot.emissive
+        self.assertEqual(em["factor"], [1.0, 0.5, 0.25])
+        self.assertEqual(em["strength"], 1.0)
+        self.assertEqual(em["base_color"], [0.9, 0.8, 0.7])
+        self.assertAlmostEqual(em["metallic"], 0.2)
+        self.assertAlmostEqual(em["roughness"], 0.4)
+        self.assertFalse(em["texture"])
+
+    def test_plain_material_has_no_emissive_or_extras(self):
+        glb = self._one_material_mesh({"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1]}})
+        _pos, _uvs, _tris, _normals, textures, _tm = threedmr.gltf_mesh(glb)
+        self.assertIsNone(textures[0].emissive)
+        self.assertIsNone(textures[0].extras)
+
+    def test_blink_without_emissive_factor_is_still_an_emitter(self):
+        glb = self._one_material_mesh({"extras": {"blink": {"group": 0, "groups": 3}}})
+        _pos, _uvs, _tris, _normals, textures, _tm = threedmr.gltf_mesh(glb)
+        self.assertIsNotNone(textures[0].emissive)
+        self.assertEqual(textures[0].emissive["factor"], [1.0, 1.0, 1.0])
+
+    def test_emissive_strength_extension_read(self):
+        glb = self._one_material_mesh({
+            "emissiveFactor": [1.0, 0.8, 0.6],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 2.5}},
+        })
+        _pos, _uvs, _tris, _normals, textures, _tm = threedmr.gltf_mesh(glb)
+        self.assertAlmostEqual(textures[0].emissive["strength"], 2.5)
+
+
 class LinearToSrgbTest(unittest.TestCase):
     """glTF baseColorFactor is linear-light (spec); materials.json diffuseColor is read as sRGB - without
     _linear_to_srgb a dark linear factor (3dmr.eu id 4, Tour_Eiffel: linear ~0.06,0.04,0.03, 83% of the
@@ -1840,6 +1901,106 @@ class UpdateMaterialsTest(unittest.TestCase):
             )
 
 
+class PbrEmissiveMaterialsTest(unittest.TestCase):
+    """Textureless emissive/blink slots (brand fascia bulbs): a version 1.5 PBR material with emissiveFactor/
+    emissiveIntensityNits, plus three_dmr.blink.json beside the materials file for the mod's blink playback."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = self.tmp.name
+        os.makedirs(os.path.join(self.d, *threedmr.MOD_MATERIALS_REL[:3]), exist_ok=True)
+        self.materials = os.path.join(self.d, *threedmr.MOD_MATERIALS_REL, threedmr.MATERIALS_FILE)
+        self.blink = os.path.join(self.d, *threedmr.MOD_MATERIALS_REL, threedmr.BLINK_FILE)
+        self.emissive = {
+            "factor": [1.0, 0.5, 0.25], "strength": 1.0,
+            "base_color": [0.9, 0.8, 0.7], "metallic": 0.2, "roughness": 0.4, "texture": False,
+        }
+        self.extras = {"blink": {"mode": "random", "group": 2, "groups": 6, "hz": 6.5, "duty": 0.5, "seed": 23}}
+
+    def _read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_emissive_slot_writes_pbr_material_and_blink_file(self):
+        threedmr.update_materials(
+            self.d, "threedmr_pass_0", None, factor=(0.8, 0.7, 0.6), double_sided=False,
+            emissive=self.emissive, extras=self.extras,
+        )
+        entry = self._read(self.materials)["threedmr_pass_0"]
+        self.assertEqual(entry["version"], 1.5)
+        self.assertEqual(entry["class"], "Material")
+        self.assertTrue(entry["persistentId"])
+        self.assertFalse(entry["translucent"])
+        stage = entry["Stages"][0]
+        self.assertEqual(stage["baseColorFactor"], [0.9, 0.8, 0.7, 1])
+        self.assertAlmostEqual(stage["metallicFactor"], 0.2)
+        self.assertAlmostEqual(stage["roughnessFactor"], 0.4)
+        self.assertTrue(stage["emissive"])
+        self.assertEqual(stage["emissiveFactor"], [1.0, 0.5, 0.25])
+        self.assertEqual(stage["emissiveIntensityNits"], threedmr.EMISSIVE_NITS)
+        self.assertNotIn("colorMap", stage)
+        doc = self._read(self.blink)
+        meta = doc["materials"]["threedmr_pass_0"]
+        self.assertEqual(meta["mode"], "random")
+        self.assertEqual(meta["group"], 2)
+        self.assertEqual(meta["groups"], 6)
+        self.assertAlmostEqual(meta["hz"], 6.5)
+        self.assertAlmostEqual(meta["duty"], 0.5)
+        self.assertEqual(meta["seed"], 23)
+        self.assertEqual(meta["factor"], [1.0, 0.5, 0.25])
+        self.assertEqual(meta["nits"], threedmr.EMISSIVE_NITS)
+
+    def test_second_identical_call_rewrites_nothing(self):
+        threedmr.update_materials(
+            self.d, "threedmr_pass_0", None, factor=(0.8, 0.7, 0.6),
+            emissive=self.emissive, extras=self.extras,
+        )
+        with mock.patch("threedmr.staging.replace", wraps=threedmr.staging.replace) as m:
+            threedmr.update_materials(
+                self.d, "threedmr_pass_0", None, factor=(0.8, 0.7, 0.6),
+                emissive=self.emissive, extras=self.extras,
+            )
+        self.assertEqual(m.call_count, 0)
+
+    def test_rewriting_without_blink_drops_its_blink_entry_and_pbr_format(self):
+        threedmr.update_materials(
+            self.d, "threedmr_pass_0", None, factor=(0.8, 0.7, 0.6),
+            emissive=self.emissive, extras=self.extras,
+        )
+        threedmr.update_materials(self.d, "threedmr_pass_0", None, factor=(0.8, 0.7, 0.6))
+        entry = self._read(self.materials)["threedmr_pass_0"]
+        self.assertNotIn("version", entry)
+        self.assertNotIn("emissiveFactor", entry["Stages"][0])
+        self.assertNotIn("threedmr_pass_0", self._read(self.blink)["materials"])
+
+    def test_stale_material_drops_its_blink_entry_too(self):
+        threedmr.update_materials(
+            self.d, "threedmr_old_0", "/temp/beamngEarth/OLD/threedmr_old_0.png",
+            emissive=self.emissive, extras=self.extras,
+        )
+        self.assertIn("threedmr_old_0", self._read(self.blink)["materials"])
+        threedmr.update_materials(self.d, "threedmr_new_0", None)
+        self.assertNotIn("threedmr_old_0", self._read(self.materials))
+        self.assertNotIn("threedmr_old_0", self._read(self.blink)["materials"])
+
+    def test_emissive_without_blink_writes_pbr_material_but_no_blink_file(self):
+        threedmr.update_materials(self.d, "threedmr_lit_0", None, emissive=self.emissive)
+        entry = self._read(self.materials)["threedmr_lit_0"]
+        self.assertEqual(entry["version"], 1.5)
+        self.assertEqual(entry["Stages"][0]["emissiveFactor"], [1.0, 0.5, 0.25])
+        self.assertFalse(os.path.exists(self.blink))
+
+    def test_classic_material_never_gets_pbr_fields(self):
+        threedmr.update_materials(self.d, "threedmr_plain_0", None, factor=(0.5, 0.5, 0.5))
+        entry = self._read(self.materials)["threedmr_plain_0"]
+        self.assertNotIn("version", entry)
+        stage = entry["Stages"][0]
+        self.assertNotIn("emissive", stage)
+        self.assertNotIn("emissiveFactor", stage)
+        self.assertEqual(stage["diffuseColor"], [0.5, 0.5, 0.5, 1])
+
+
 class ViewerMaterialsTest(unittest.TestCase):
     """write_viewer_materials: the page's copy of a tile's baked model materials, beside the textures
     (native/viewer/web/materials.js reads /data/threedmr_cache/three_dmr.materials.json) - the game's own file
@@ -1889,6 +2050,24 @@ class ViewerMaterialsTest(unittest.TestCase):
     def test_empty_specs_write_nothing(self):
         threedmr.write_viewer_materials(self.tmp, [])
         self.assertFalse(os.path.exists(self.path))
+
+    def test_eight_tuple_spec_writes_pbr_emissive_and_blink_file(self):
+        emissive = {"factor": [1.0, 0.9, 0.7], "strength": 2.0, "base_color": [0.5, 0.4, 0.3],
+                    "metallic": 0.1, "roughness": 0.3, "texture": False}
+        extras = {"blink": {"mode": "random", "group": 1, "groups": 4, "hz": 5.0, "duty": 0.4, "seed": 7}}
+        threedmr.write_viewer_materials(self.tmp, [
+            ("threedmr_lit_0", None, (0.8, 0.7, 0.6), False, None, True, emissive, extras),
+        ])
+        data = self._read()
+        entry = data["threedmr_lit_0"]
+        self.assertEqual(entry["version"], 1.5)
+        self.assertEqual(entry["Stages"][0]["emissiveFactor"], [1.0, 0.9, 0.7])
+        self.assertEqual(entry["Stages"][0]["emissiveIntensityNits"], threedmr.EMISSIVE_NITS * 2.0)
+        blink_path = os.path.join(os.path.dirname(self.path), threedmr.BLINK_FILE)
+        with open(blink_path, encoding="utf-8") as f:
+            blink = json.load(f)
+        self.assertEqual(blink["materials"]["threedmr_lit_0"]["group"], 1)
+        self.assertEqual(blink["materials"]["threedmr_lit_0"]["factor"], [1.0, 0.9, 0.7])
 
 
 def _osm_square_xml(model_id, half_diag_e, half_diag_n, lat0=0.0, lon0=0.0, tag=True):

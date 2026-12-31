@@ -41,6 +41,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 
@@ -88,6 +89,15 @@ MOD_MATERIALS_REL = (
     "beamngEarth",
 )
 MATERIALS_FILE = "three_dmr.materials.json"
+# Blink metadata of the materials in MATERIALS_FILE (a glTF material's extras.blink: brand fascia bulbs): a JSON
+# {"materials": {<material>: {"group", "groups", "hz", "duty", "seed", "factor", "nits", ...}}}, read by the mod
+# (roads.lua -> nightlights.lua) which toggles each group's emissiveFactor/emissiveIntensityNits. Written beside
+# MATERIALS_FILE so the mod finds it in the same folder.
+BLINK_FILE = "three_dmr.blink.json"
+# Peak luminance of a textureless emissive slot written as a version 1.5 (PBR) material (emissiveIntensityNits, what
+# tunnel.materials.json's lights and nightlights.lua use): glTF only has a 0..1 emissiveFactor, the engine wants
+# physical nits. 200 is the buildings' lit-window level - clearly lit at night, still readable by day.
+EMISSIVE_NITS = 200.0
 # The translucency fields a material carries at its TOP level (BeamNG reads them there only, never off a
 # Stage - example_glass_dmg): _material_stage's second return value's keys, and what update_materials'
 # no-op check compares between an existing entry and the freshly built one. translucent/translucentBlendOp
@@ -120,6 +130,19 @@ class UnsupportedModelError(Exception):
     """gltf_mesh: every primitive of the model used geometry this decoder can't read (Draco-compressed, so
     far - we don't implement Draco). Raised instead of returning an empty mesh, so the caller treats the
     model as absent rather than placing a TSStatic with nothing in it."""
+
+
+class MaterialSlot(tuple):
+    """One slot of gltf_mesh's textures list: the old 6-tuple (bytes, ext, factor, has_alpha, alpha_cutoff,
+    double_sided) that still unpacks and indexes exactly like a tuple, plus the glTF material's emissive/PBR
+    info (.emissive) and its own "extras" dict (.extras: brand_fascia's blink metadata), both None when the
+    material has none. Old callers that unpack six fields keep working; buildings/pointobjects read the two
+    attributes to write the engine's PBR emissive material and the blink side-file."""
+    def __new__(cls, fields, emissive=None, extras=None):
+        self = super().__new__(cls, fields)
+        self.emissive = emissive
+        self.extras = extras
+        return self
 
 
 def tag_3dmr(tags):
@@ -2093,11 +2116,77 @@ def _gltf_double_sided(gltf, mat_idx):
     return bool(mats[mat_idx].get("doubleSided", False))
 
 
+def _resolve_material_meta(gltf, mat_idx):
+    """(emissive, extras) of glTF material mat_idx.
+
+    emissive is None, or a dict {"factor": [r, g, b] (linear glTF emissiveFactor), "strength" (KHR_materials_
+    emissive_strength, default 1), "base_color": [r, g, b] (linear baseColorFactor), "metallic", "roughness",
+    "texture": bool (emissiveTexture present)} - handed to update_materials as the emissive dict (buildings.py /
+    pointobjects.py pass it through unchanged). A material whose emissiveFactor is black/absent and has no
+    emissive texture still counts as emitting when it carries blink extras (the generator may rely on the
+    player's blink file for its glow). extras is None, or the material's own glTF "extras" dict (blink)."""
+    if mat_idx is None:
+        return None, None
+    mats = gltf.get("materials", [])
+    if not 0 <= mat_idx < len(mats):
+        return None, None
+    material = mats[mat_idx] or {}
+    extras = material.get("extras")
+    if not isinstance(extras, dict) or not extras:
+        extras = None
+    factor = material.get("emissiveFactor")
+    ec = (
+        [float(c) for c in factor[:3]]
+        if isinstance(factor, (list, tuple)) and len(factor) >= 3
+        else [0.0, 0.0, 0.0]
+    )
+    strength = 1.0
+    exts = material.get("extensions") or {}
+    if isinstance(exts, dict):
+        es = exts.get("KHR_materials_emissive_strength")
+        if isinstance(es, dict) and es.get("emissiveStrength") is not None:
+            try:
+                strength = float(es["emissiveStrength"])
+            except (TypeError, ValueError):
+                strength = 1.0
+    has_em_tex = bool(material.get("emissiveTexture"))
+    blink = extras.get("blink") if isinstance(extras, dict) else None
+    if not (any(c > 0.0 for c in ec) or has_em_tex or isinstance(blink, dict)):
+        return None, extras
+    if not any(c > 0.0 for c in ec):
+        ec = [1.0, 1.0, 1.0]
+    pbr = material.get("pbrMetallicRoughness") or {}
+    base = pbr.get("baseColorFactor") if isinstance(pbr, dict) else None
+    base_color = (
+        [float(c) for c in base[:3]]
+        if isinstance(base, (list, tuple)) and len(base) >= 3
+        else [1.0, 1.0, 1.0]
+    )
+    try:
+        metallic = float(pbr.get("metallicFactor", 1.0))
+    except (TypeError, ValueError, AttributeError):
+        metallic = 1.0
+    try:
+        roughness = float(pbr.get("roughnessFactor", 1.0))
+    except (TypeError, ValueError, AttributeError):
+        roughness = 1.0
+    emissive = {
+        "factor": ec,
+        "strength": strength,
+        "base_color": base_color,
+        "metallic": max(0.0, min(1.0, metallic)),
+        "roughness": max(0.0, min(1.0, roughness)),
+        "texture": has_em_tex,
+    }
+    return emissive, extras
+
+
 def gltf_mesh(glb, model_id=None):
     """Decode a .glb into one combined mesh: (positions (n,3) float64, uvs (n,2) float64, tris (m,3) int64,
     normals (n,3) float64 or None, textures, tri_materials (m,) int64). Y-up (glTF) is converted to Z-up
-    (BeamNG) and v is flipped to the Collada convention (v_dae = 1 - v_gltf). textures is a list of (bytes,
-    ext, factor, has_alpha, alpha_cutoff, double_sided) (bytes/ext (None, None) for an untextured material/slot; factor its
+    (BeamNG) and v is flipped to the Collada convention (v_dae = 1 - v_gltf). textures is a list of MaterialSlot
+    (a 6-tuple (bytes, ext, factor, has_alpha, alpha_cutoff, double_sided), unpacking as before, with .emissive/
+    .extras attributes - _resolve_material_meta) (bytes/ext (None, None) for an untextured material/slot; factor its
     baseColorFactor RGB (sRGB), or None if it has none or is white; has_alpha/alpha_cutoff whether/how this
     slot needs translucency in the engine material - _resolve_texture; double_sided whether its engine material
     is drawn from both sides - slot_sidedness), one per distinct material used by a
@@ -2128,6 +2217,8 @@ def gltf_mesh(glb, model_id=None):
     tex_slot = {}
     tex_cache = {}
     slot_ds = []  # per slot: its glTF material's own doubleSided
+    slot_emissive = []  # per slot: its glTF material's own emissive/PBR info (_resolve_material_meta)
+    slot_extras = []  # per slot: its glTF material's own extras (blink)
     vert_off = 0
     n_prims, n_skipped, n_dropped_verts = 0, 0, 0
     for mesh_idx, mat in instances:
@@ -2192,6 +2283,9 @@ def gltf_mesh(glb, model_id=None):
                 tex_slot[mat_idx] = len(textures)
                 textures.append(_resolve_texture(gltf, bin_chunk, mat_idx, tex_cache))
                 slot_ds.append(_gltf_double_sided(gltf, mat_idx))
+                em, ex = _resolve_material_meta(gltf, mat_idx)
+                slot_emissive.append(em)
+                slot_extras.append(ex)
             slot = tex_slot[mat_idx]
 
             all_pos.append(
@@ -2244,7 +2338,10 @@ def gltf_mesh(glb, model_id=None):
     positions, uvs, normals, tris, tri_materials = _dedup_tris(
         positions, uvs, normals, tris, tri_materials, model_id=model_id, double_sided=double_sided
     )
-    textures = [tex + (ds,) for tex, ds in zip(textures, double_sided)]
+    textures = [
+        MaterialSlot(tex + (ds,), emissive=em, extras=ex)
+        for tex, ds, em, ex in zip(textures, double_sided, slot_emissive, slot_extras)
+    ]
 
     if len(tris) > MAX_TRIANGLES:
         raise UnsupportedModelError(f"3dmr model {model_id}: {len(tris)} triangles (over {MAX_TRIANGLES})")
@@ -2702,6 +2799,158 @@ def _dead_colormap(user_dir, stage0):
 _MOD_MISSING_LOGGED = False
 
 
+def _srgb_to_linear(c):
+    """One sRGB channel (0..1) to linear light (the inverse of _linear_to_srgb)."""
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _emissive_parts(emissive, factor):
+    """(emissive_factor [r,g,b], strength, base_color [r,g,b] linear, metallic, roughness) from an emissive
+    dict (gltf_mesh's MaterialSlot.emissive: {"factor", "strength", "base_color", "metallic", "roughness"})
+    or None, with factor (sRGB, _resolve_texture's) as the fallback base colour."""
+    em = emissive if isinstance(emissive, dict) else {}
+    fac = em.get("factor")
+    if not (isinstance(fac, (list, tuple)) and len(fac) >= 3):
+        fac = factor if isinstance(factor, (list, tuple)) and len(factor) >= 3 else [1.0, 1.0, 1.0]
+    ef = [max(0.0, min(1.0, float(c))) for c in list(fac)[:3]]
+    try:
+        strength = max(0.0, float(em.get("strength", 1.0)))
+    except (TypeError, ValueError):
+        strength = 1.0
+    base = em.get("base_color")
+    if isinstance(base, (list, tuple)) and len(base) >= 3:
+        bc = [max(0.0, min(1.0, float(c))) for c in list(base)[:3]]
+    elif isinstance(factor, (list, tuple)) and len(factor) >= 3:
+        bc = [_srgb_to_linear(c) for c in list(factor)[:3]]
+    else:
+        bc = [1.0, 1.0, 1.0]
+
+    def unit(key, default):
+        try:
+            return max(0.0, min(1.0, float(em.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    return ef, strength, bc, unit("metallic", 0.0), unit("roughness", 0.6)
+
+
+def _blink_meta(extras):
+    """Normalized blink metadata from a glTF material's extras.blink (brand_fascia's dot groups), or None:
+    {"mode": "random", "group", "groups", "hz", "duty", "seed"}. The group/groups/hz/duty/seed fields are the
+    same contract /models (frontend/models/src/blink.js) plays; factor/nits are added by _blink_entry."""
+    if not isinstance(extras, dict):
+        return None
+    blink = extras.get("blink")
+    if not isinstance(blink, dict):
+        return None
+    try:
+        groups = max(1, min(12, int(blink.get("groups", 1) or 1)))
+    except (TypeError, ValueError):
+        groups = 1
+    try:
+        group = max(0, min(groups - 1, int(blink.get("group", 0) or 0)))
+    except (TypeError, ValueError):
+        group = 0
+    try:
+        hz = max(0.2, min(40.0, float(blink.get("hz", 6.5))))
+    except (TypeError, ValueError):
+        hz = 6.5
+    try:
+        duty = max(0.05, min(0.95, float(blink.get("duty", 0.5))))
+    except (TypeError, ValueError):
+        duty = 0.5
+    try:
+        seed = int(blink.get("seed", 0) or 0)
+    except (TypeError, ValueError):
+        seed = 0
+    return {
+        "mode": str(blink.get("mode") or "random"),
+        "group": group,
+        "groups": groups,
+        "hz": hz,
+        "duty": duty,
+        "seed": seed,
+    }
+
+
+def _blink_entry(extras, emissive, factor):
+    """The three_dmr.blink.json entry of a material: _blink_meta plus its lit factor (glTF emissiveFactor) and
+    luminance in nits (the same values its PBR material carries, so the mod's toggle restores them)."""
+    meta = _blink_meta(extras)
+    if meta is None:
+        return None
+    ef, strength, _bc, _m, _r = _emissive_parts(emissive, factor)
+    meta["factor"] = [round(c, 4) for c in ef]
+    meta["nits"] = round(EMISSIVE_NITS * strength, 3)
+    return meta
+
+
+def _pbr_emissive_entry(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided,
+                        emissive, extras):
+    """A version 1.5 (PBR) Material for a textureless emissive/blink slot (brand fascia bulbs): the classic
+    format (diffuseColor Stages, no version) has no emissive at all, while tunnel.materials.json's lights and
+    nightlights.lua prove the PBR fields emissive/emissiveFactor/emissiveIntensityNits work in the engine.
+    None when the slot is textured or doesn't emit (the classic _material_stage path is used as before:
+    classic materials must never carry PBR fields, see TRANSLUCENCY_KEYS)."""
+    if texture_vfs is not None:
+        return None
+    if emissive is None and _blink_meta(extras) is None:
+        return None
+    ef, strength, bc, metallic, roughness = _emissive_parts(emissive, factor)
+    nits = round(EMISSIVE_NITS * strength, 3)
+    stage = {
+        "baseColorFactor": [*bc, 1],
+        "metallicFactor": metallic,
+        "roughnessFactor": roughness,
+        "emissive": True,
+        "emissiveFactor": ef,
+        "emissiveIntensityNits": nits,
+    }
+    return {
+        "name": material_name,
+        "mapTo": material_name,
+        "class": "Material",
+        "version": 1.5,
+        "persistentId": str(uuid.uuid5(uuid.NAMESPACE_URL, "beamng-earth/threedmr/" + material_name)),
+        "Stages": [stage, {}, {}, {}],
+        "translucent": False,
+    }
+
+
+def _update_blink_entries(path, entries):
+    """Merge blink entries (name -> metadata, or None to drop that material's entry) into BLINK_FILE, written
+    atomically and only when something actually changed. A materials.json entry dropped as stale passes None
+    here too, so the mod never ticks a material that no longer exists."""
+    if not entries:
+        return
+    doc = None
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+    except (OSError, ValueError):
+        doc = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("materials"), dict):
+        doc = None
+    mats = dict(doc["materials"]) if doc else {}
+    before = json.dumps(mats, sort_keys=True)
+    for name, meta in entries.items():
+        if meta is None:
+            mats.pop(name, None)
+        else:
+            mats[name] = meta
+    if json.dumps(mats, sort_keys=True) == before:
+        return
+    out = dict(doc) if doc else {"schema": "three_dmr.blink/1"}
+    out["materials"] = mats
+    tmp = staging.tmp_for(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, sort_keys=True)
+        f.write("\n")
+    staging.replace(tmp, path)
+
+
 def update_materials(
     user_dir,
     material_name,
@@ -2710,6 +2959,8 @@ def update_materials(
     has_alpha=False,
     alpha_cutoff=None,
     double_sided=True,
+    emissive=None,
+    extras=None,
 ):
     """Ensure <user_dir>/mods/unpacked/beamng_earth/.../beamngEarth/three_dmr.materials.json has a material
     named material_name using texture_vfs (its game-path, "/temp/beamngEarth/<sid>/threedmr_<id>.png") as its
@@ -2724,7 +2975,13 @@ def update_materials(
     its /temp/beamngEarth/<sid>/... session folder was wiped on an anchor change, revisit() can still return a
     tile whose cdae references that dead material) are dropped from the file on every call, logged; the entry
     for material_name itself is never dropped this way (it is about to be written below instead). None (no mod
-    installed, logged) if the mod isn't there to write into."""
+    installed, logged) if the mod isn't there to write into.
+
+    emissive/extras: a MaterialSlot's own metadata (gltf_mesh's .emissive/.extras). A textureless slot with an
+    emissive dict and/or extras.blink is written as a version 1.5 (PBR) material with emissiveFactor/
+    emissiveIntensityNits; extras.blink also lands in BLINK_FILE beside MATERIALS_FILE for the mod's blink
+    playback (roads.lua -> nightlights.lua), and its entry is dropped when the material is rewritten without
+    one or goes stale."""
     mod_root = os.path.join(user_dir, *MOD_MATERIALS_REL[:3])
     if not os.path.isdir(mod_root):
         global _MOD_MISSING_LOGGED
@@ -2741,7 +2998,7 @@ def update_materials(
     path = os.path.join(materials_dir, MATERIALS_FILE)
     with _materials_locked(path):
         return _update_materials_file(path, user_dir, material_name, texture_vfs, factor, has_alpha, alpha_cutoff,
-                                      double_sided)
+                                      double_sided, emissive, extras)
 
 
 _MATERIALS_TLOCK = threading.Lock()
@@ -2769,7 +3026,8 @@ def _materials_locked(path):
                 xproc.release(lock)
 
 
-def _update_materials_file(path, user_dir, material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided):
+def _update_materials_file(path, user_dir, material_name, texture_vfs, factor, has_alpha, alpha_cutoff,
+                           double_sided, emissive=None, extras=None):
     try:
         with open(path) as f:
             data = json.load(f)
@@ -2788,31 +3046,46 @@ def _update_materials_file(path, user_dir, material_name, texture_vfs, factor, h
     if stale:
         log.info("materials: dropped %d stale entries", len(stale))
 
-    stage0, translucency = _material_stage(texture_vfs, factor, has_alpha, alpha_cutoff)
-    entry = {
-        "name": material_name,
-        "mapTo": material_name,
-        "class": "Material",
-        "Stages": [stage0, {}, {}, {}],
-        "doubleSided": bool(double_sided),
-    }
-    if translucency is not None:
-        entry.update(translucency)
-    existing = data.get(material_name)
-    if (
-        existing is not None
-        and existing.get("Stages", [{}])[0] == stage0
-        and not _dead_colormap(user_dir, stage0)
-        and all(existing.get(k) == entry.get(k) for k in TRANSLUCENCY_KEYS + ("doubleSided",))
-    ):
-        return None
+    blink = _blink_entry(extras, emissive, factor)
+    pbr = _pbr_emissive_entry(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided,
+                              emissive, extras)
+    changed = False
+    if pbr is not None:
+        existing = data.get(material_name)
+        if existing != pbr:
+            data[material_name] = pbr
+            changed = True
+    else:
+        stage0, translucency = _material_stage(texture_vfs, factor, has_alpha, alpha_cutoff)
+        entry = {
+            "name": material_name,
+            "mapTo": material_name,
+            "class": "Material",
+            "Stages": [stage0, {}, {}, {}],
+            "doubleSided": bool(double_sided),
+        }
+        if translucency is not None:
+            entry.update(translucency)
+        existing = data.get(material_name)
+        if not (
+            existing is not None
+            and existing.get("Stages", [{}])[0] == stage0
+            and not _dead_colormap(user_dir, stage0)
+            and all(existing.get(k) == entry.get(k) for k in TRANSLUCENCY_KEYS + ("doubleSided",))
+        ):
+            data[material_name] = entry
+            changed = True
 
-    data[material_name] = entry
-    tmp = staging.tmp_for(path)
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    staging.replace(tmp, path)
+    if changed:
+        tmp = staging.tmp_for(path)
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        staging.replace(tmp, path)
+
+    blink_updates = {name: None for name in stale}
+    blink_updates[material_name] = blink
+    _update_blink_entries(os.path.join(os.path.dirname(path), BLINK_FILE), blink_updates)
     return None
 
 
@@ -2820,8 +3093,9 @@ def write_viewer_materials(cache_root, specs):
     """The page's own copy of the baked models' material definitions (native/viewer/web/materials.js reads
     /data/threedmr_cache/three_dmr.materials.json, beside the models' textures): update_materials writes the game's
     file under the mod folder, which the built-in page need not have installed. A whole tile's models go in one
-    read-modify-write (specs: [(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided)]); nothing
-    is written when every entry already matches. cache_root: the folder threedmr_cache sits in (_persistent_png_dir)."""
+    read-modify-write (specs: [(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided)] or the
+    8-field form with emissive/extras after it - buildings._section_mat_tex's); nothing is written when every entry
+    already matches. cache_root: the folder threedmr_cache sits in (_persistent_png_dir)."""
     if not specs:
         return
     path = os.path.join(_persistent_png_dir(cache_root), MATERIALS_FILE)
@@ -2838,25 +3112,37 @@ def _write_viewer_materials_file(path, specs):
     except (OSError, ValueError):
         data = {}
     changed = False
-    for material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided in specs:
-        stage0, translucency = _material_stage(texture_vfs, factor, has_alpha, alpha_cutoff)
-        entry = {
-            "name": material_name,
-            "mapTo": material_name,
-            "class": "Material",
-            "Stages": [stage0, {}, {}, {}],
-            "doubleSided": bool(double_sided),
-        }
-        if translucency is not None:
-            entry.update(translucency)
+    blink_updates = {}
+    for spec in specs:
+        if len(spec) >= 8:
+            material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided, emissive, extras = spec[:8]
+        else:
+            material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided = spec[:6]
+            emissive = extras = None
+        pbr = _pbr_emissive_entry(material_name, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided,
+                                  emissive, extras)
+        if pbr is not None:
+            entry = pbr
+        else:
+            stage0, translucency = _material_stage(texture_vfs, factor, has_alpha, alpha_cutoff)
+            entry = {
+                "name": material_name,
+                "mapTo": material_name,
+                "class": "Material",
+                "Stages": [stage0, {}, {}, {}],
+                "doubleSided": bool(double_sided),
+            }
+            if translucency is not None:
+                entry.update(translucency)
         if data.get(material_name) != entry:
             data[material_name] = entry
             changed = True
-    if not changed:
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = staging.tmp_for(path)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    staging.replace(tmp, path)
+        blink_updates[material_name] = _blink_entry(extras, emissive, factor)
+    if changed:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = staging.tmp_for(path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        staging.replace(tmp, path)
+    _update_blink_entries(os.path.join(os.path.dirname(path), BLINK_FILE), blink_updates)

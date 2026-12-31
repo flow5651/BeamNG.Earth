@@ -121,6 +121,8 @@ local lampGlowEnabled
 local lastCheck = -1e9
 local shown = {}         -- material name -> the factor and nits set (set again only when they change)
 local shownMap = {}      -- material name -> the emissive map set (none: its materials.json's, M.MAPS' first)
+local blinkList = {}     -- three_dmr.blink.json's materials (brand fascia bulbs): { name, group, groups, hz, duty, seed, factor, nits }
+local blinkShown = {}    -- material name -> the last emissive state applied (true/false)
 local lastLights = -1e9
 M.night = nil            -- the state applied (nil: none yet)
 M.errors = 0
@@ -374,6 +376,70 @@ local function stepLights(night)
   for _, e in ipairs(free) do if e.at then place(e, nil) end end
 end
 
+-- Blink metadata from three_dmr.blink.json (roads.lua loads it when the custom materials change): each material
+-- group toggles on/off independently with a random fast pattern (the same hash/blinkLevel contract as /models'
+-- frontend/models/src/blink.js: rate jitter and phase from seed+group, a random state per clock slot with duty).
+function M.setBlink(data)
+  blinkList, blinkShown = {}, {}
+  local mats = type(data) == 'table' and data.materials or nil
+  if type(mats) ~= 'table' then return end
+  for name, b in pairs(mats) do
+    if type(name) == 'string' and type(b) == 'table' and type(b.factor) == 'table' then
+      local groups = math.max(1, math.min(12, math.floor(tonumber(b.groups) or 1)))
+      local group = math.max(0, math.min(groups - 1, math.floor(tonumber(b.group) or 0)))
+      local hz = math.max(0.2, math.min(40, tonumber(b.hz) or 6.5))
+      local duty = math.max(0.05, math.min(0.95, tonumber(b.duty) or 0.5))
+      local seed = math.floor(tonumber(b.seed) or 0)
+      local nits = math.max(0, tonumber(b.nits) or 200)
+      local f = string.format('%g %g %g', tonumber(b.factor[1]) or 1, tonumber(b.factor[2]) or 1,
+                              tonumber(b.factor[3]) or 1)
+      blinkList[#blinkList + 1] = { name = name, group = group, groups = groups, hz = hz, duty = duty,
+                                    seed = seed, factor = f, nits = nits }
+    end
+  end
+end
+
+-- Deterministic hash (seed, group, slot) -> [0, 1): only small integers multiplied before bit.tobit (products stay
+-- inside double's exact range), then pure xor/shift mixing.
+local function blinkHash(a, b, c)
+  local h = bit.bxor(bit.tobit(a * 73856093), bit.tobit(b * 19349663), bit.tobit(c * 83492791))
+  h = bit.bxor(h, bit.rshift(h, 15))
+  h = bit.bxor(h, bit.lshift(h, 7))
+  h = bit.bxor(h, bit.rshift(h, 11))
+  h = bit.bxor(h, bit.lshift(h, 5))
+  return bit.band(h, 0x7fffffff) / 2147483648
+end
+
+local function blinkLevel(b, now)
+  local jitter = 0.6 + 0.8 * blinkHash(b.seed, b.group, 11)
+  local phase = blinkHash(b.seed, b.group, 23) * 17.0
+  local slot = math.floor(now * b.hz * jitter + phase)
+  return blinkHash(b.seed, b.group, slot) < b.duty
+end
+
+-- Toggle each blinking material only when its group's state changes (flush/reload only then, not every frame).
+local function tickBlink(now)
+  for _, b in ipairs(blinkList) do
+    local on = blinkLevel(b, now)
+    if blinkShown[b.name] ~= on then
+      local m = scenetree.findObject(b.name)
+      if m then
+        local ok = pcall(function()
+          m:setField('emissiveFactor', 0, on and b.factor or '0 0 0')
+          m:setField('emissiveIntensityNits', 0, tostring(on and b.nits or -1))
+          m:flush()
+          m:reload()
+        end)
+        if ok then
+          blinkShown[b.name] = on
+        else
+          M.errors = M.errors + 1
+        end
+      end
+    end
+  end
+end
+
 -- Every frame (core.lua; cheap: day / night and the night's step looked at every CHECK_S, a material set only when its
 -- glow or map changes, or when it is first found (a material file loaded after a check); the lights every LIGHTS_S).
 function M.update()
@@ -383,6 +449,7 @@ function M.update()
     local night = M.isNight()
     if night ~= nil then apply(night, night and M.step(M.hour()) or nil) end
   end
+  if #blinkList > 0 then tickBlink(now) end
   if now - lastLights >= M.LIGHTS_S and (M.night or #pool > 0) then
     lastLights = now
     local ok = pcall(stepLights, M.night == true)
@@ -394,6 +461,7 @@ end
 function M.reset()
   lampGlowEnabled = nil
   M.night, M.nightStep, lastCheck, lastLights, shown, shownMap = nil, nil, -1e9, -1e9, {}, {}
+  blinkShown = {}
   for _, e in ipairs(pool) do
     local o = scenetree.findObjectById(e.id)
     if o then o:delete() end
@@ -405,7 +473,8 @@ function M.status()
   local on, n = 0, 0
   for _, e in ipairs(pool) do if e.at then on = on + 1 end end
   for _, list in pairs(lenses) do n = n + #list end
-  return { night = M.night, step = M.nightStep, errors = M.errors, lights = #pool, lit = on, lenses = n }
+  return { night = M.night, step = M.nightStep, errors = M.errors, lights = #pool, lit = on, lenses = n,
+           blink = #blinkList }
 end
 
 return M

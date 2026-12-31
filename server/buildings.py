@@ -6540,14 +6540,21 @@ def _tex_to_png(tex, ext):
     return buf.getvalue()
 
 
-def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds=None):
-    """[(material, texture file name or None, factor, has_alpha, alpha_cutoff, double_sided), ...] of one write_model
-    section result, single-material ("material"/"texture") or several ("materials"/"textures") - told apart
-    by which key is actually there, since a split model's own later sections (threedmr._write_section's
+def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds=None,
+                     emissives=None, extras=None):
+    """[(material, texture file name or None, factor, has_alpha, alpha_cutoff, double_sided, emissive, extras), ...]
+    of one write_model section result, single-material ("material"/"texture") or several ("materials"/"textures") -
+    told apart by which key is actually there, since a split model's own later sections (threedmr._write_section's
     force_multi) always come back plural even when the model as a whole only has one material. double_sideds:
-    per slot (threedmr.gltf_mesh's textures' 6th field), None all doubleSided."""
+    per slot (threedmr.gltf_mesh's textures' 6th field), None all doubleSided. emissives/extras: the slots' own
+    MaterialSlot.emissive/.extras attributes (PBR emissive material and blink metadata), None (not given or old
+    6-tuple textures) means no metadata."""
     if double_sideds is None:
         double_sideds = [True] * len(factors)
+    if emissives is None:
+        emissives = [None] * len(factors)
+    if extras is None:
+        extras = [None] * len(factors)
     if "materials" in sec_res:
         return list(
             zip(
@@ -6557,6 +6564,8 @@ def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds=
                 sec_res["has_alpha"],
                 sec_res["alpha_cutoff"],
                 double_sideds,
+                emissives,
+                extras,
             )
         )
     return [
@@ -6567,6 +6576,8 @@ def _section_mat_tex(sec_res, factors, has_alphas, alpha_cutoffs, double_sideds=
             sec_res["has_alpha"],
             sec_res["alpha_cutoff"],
             double_sideds[0],
+            emissives[0],
+            extras[0],
         )
     ]
 
@@ -6784,6 +6795,8 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
             has_alphas = [t[3] for t in textures]
             alpha_cutoffs = [t[4] for t in textures]
             double_sideds = [bool(t[5]) if len(t) > 5 else True for t in textures]   # (one-sided: modelled back faces)
+            emissives = [getattr(t, "emissive", None) for t in textures]   # (MaterialSlot: PBR emissive slots)
+            slot_extras = [getattr(t, "extras", None) for t in textures]   # (MaterialSlot: blink metadata)
             if len(pngs) == 1:
                 res = threedmr.write_model(
                     out_dir,
@@ -6837,13 +6850,17 @@ def _custom_tile_entries(frame, custom, ground, out_dir, vfs_dir, road_ends=None
                     has_alpha,
                     alpha_cutoff,
                     double_sided,
-                ) in _section_mat_tex(sec, factors, has_alphas, alpha_cutoffs, double_sideds):
+                    emissive,
+                    extras,
+                ) in _section_mat_tex(sec, factors, has_alphas, alpha_cutoffs, double_sideds,
+                                       emissives, slot_extras):
                     texture_vfs = f"{tex_vfs_dir}/{tex_name}" if tex_name else None
                     threedmr.update_materials(
                         user_dir, material, texture_vfs, factor, has_alpha, alpha_cutoff,
-                        double_sided=double_sided,
+                        double_sided=double_sided, emissive=emissive, extras=extras,
                     )
-                    viewer_mats.append((material, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided))
+                    viewer_mats.append((material, texture_vfs, factor, has_alpha, alpha_cutoff, double_sided,
+                                        emissive, extras))
                 entry = {"shape": f"{vfs_dir}/{sec['shape']}", "pos": pos_xy}
                 if plate is not None:
                     entry["col"] = False    # (drawn only: the car is carried by its deck slab)
