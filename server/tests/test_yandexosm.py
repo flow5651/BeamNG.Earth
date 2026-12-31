@@ -341,6 +341,26 @@ class ImmersiveParkTest(unittest.TestCase):
             for t in tiles:
                 self.assertTrue(os.path.isfile(r.immersive_path(t)))
 
+    def test_immersive_polygons_are_deduplicated_across_tiles(self):
+        # a cell spans two server rows and a polygon crossing the edge comes whole in both tiles: keep it once
+        tiles = yr.server_tiles(KEY)
+        self.assertGreaterEqual(len(tiles), 1)
+        park = {"type": "Feature",
+                "properties": {"layer": "Immersive_park_polygon_pedestrian_stone", "kind": "park"},
+                "geometry": {"type": "Polygon", "coordinates": [
+                    [[56.0, 53.0], [56.02, 53.0], [56.02, 53.02], [56.0, 53.02], [56.0, 53.0]]]}}
+
+        class Fetcher:
+            def get(self, url, kind="demand"):
+                body = json.dumps({"type": "FeatureCollection", "features": [park]}).encode("utf-8")
+                return netfetch.Response(200, body)
+
+        with tempfile.TemporaryDirectory() as d:
+            r = yr.Reader(d, Fetcher(), "http://127.0.0.1:8787/api/2gis")
+            got = r.immersive_polygons(KEY)
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0]["layer"], "Immersive_park_polygon_pedestrian_stone")
+
 
 class OvertureParkingFilterTest(unittest.TestCase):
     @staticmethod
@@ -478,14 +498,17 @@ class LandUseParkFilterTest(unittest.TestCase):
         md = mapdata.MapData.__new__(mapdata.MapData)
         md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": parks})()
         out = md._add_park_surfaces(KEY, feats, "demand")
-        self.assertEqual(len(out), 7)
+        self.assertEqual(len(out), 6)                  # the road polygon is left to earthd's roads/parking
         self.assertEqual(out.ids[0], "yandex:1")       # existing features stay first (ids stay ascending)
         at = [str(x) for x in out.attrs["area_type"]]
         sf = [str(x) for x in out.attrs["surface"]]
         cl = [str(x) for x in out.attrs["class"]]
-        self.assertEqual(at[1:], ["paved", "asphalt", "asphalt", "asphalt", "beach", "flowerbed"])
-        self.assertEqual(sf[1:], ["paving_stones", "asphalt", "asphalt", "asphalt", "", ""])
-        self.assertEqual(cl[1:], ["pedestrian", "pedestrian", "pedestrian", "pedestrian", "beach", "flowerbed"])
+        sub = [str(x) for x in out.attrs["subtype"]]
+        self.assertEqual(at[1:], ["paved", "asphalt", "asphalt", "beach", "flowerbed"])
+        self.assertEqual(sf[1:], ["paving_stones", "asphalt", "asphalt", "", ""])
+        self.assertEqual(cl[1:], ["pedestrian", "pedestrian", "pedestrian", "beach", "flowerbed"])
+        # subtype "land_use": surface.paint_plazas must not paint them as flat 1 m mask/photo slabs
+        self.assertEqual(sub[1:], ["land_use"] * 5)
         # a feature with holes keeps them as rings of its polygon
         hole = [{"outer": self._rect(53.0, 56.0, 53.01, 56.01),
                  "holes": [self._rect(53.002, 56.002, 53.004, 56.004)],

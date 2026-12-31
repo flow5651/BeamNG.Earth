@@ -677,13 +677,18 @@ def _convex_hull(points):
 
 def _park_surface_style(layer):
     """(area_type, class, subtype, surface) for a 2GIS Immersive_park_polygon_* layer as earthd's land_use reads
-    them: paved paths/squares carry surface=paving_stones (areaground pavers + vector mesh), roads/bike paths
-    asphalt, the beach sand, playgrounds/sport lawns (flowerbed/football/tennis -> grass)."""
+    them: paved paths/squares carry surface=paving_stones (areaground pavers + vector mesh), bike/asphalt paths
+    asphalt, the beach sand, playgrounds/sport lawns (flowerbed/football/tennis -> grass). The subtype stays
+    "land_use" (not the pedestrian plaza): surface.paint_plazas would otherwise paint the park's paths into the
+    1 m mask/photo as flat slabs instead of the textured areas mesh (areamesh/areas.js). The road polygons are
+    None: earthd builds the streets and parking lots from the road/parking features inside the park."""
     l = str(layer or "").strip().lower()
+    if l.endswith("_road"):
+        return None
     if "pedestrian_stone" in l or "pedestrian_gravel" in l or "pedestrian_wood" in l:
-        return "paved", "pedestrian", "pedestrian", "paving_stones"
-    if "pedestrian_asphalt" in l or l.endswith("_road") or "_bike" in l:
-        return "asphalt", "pedestrian", "pedestrian", "asphalt"
+        return "paved", "pedestrian", "land_use", "paving_stones"
+    if "pedestrian_asphalt" in l or "_bike" in l:
+        return "asphalt", "pedestrian", "land_use", "asphalt"
     if "pedestrian_sand" in l or "beach" in l:
         return "beach", "beach", "land_use", ""
     if "football" in l:
@@ -1620,10 +1625,12 @@ class MapData:
 
     def _add_park_surfaces(self, key, feats, kind="demand"):
         """feats with the 2GIS Immersive_* park surfaces added as synthetic land_use Features: pedestrian stone/
-        gravel/wood -> paved (surface paving_stones), asphalt/road/bike -> asphalt, sand -> beach, grass/sport/
+        gravel/wood -> paved (surface paving_stones), asphalt/bike -> asphalt, sand -> beach, grass/sport/
         playgrounds -> flowerbed/football/tennis. areaground/areamesh stream the paved ones as textured vector
         meshes (pavers/asphalt) and paint the grass/sand into the terrain masks, so earthd draws the park's own
-        paths, lawns and sand realistically instead of the flat 2GIS scene overlay."""
+        paths, lawns and sand realistically instead of the flat 2GIS scene overlay. The Immersive road polygons
+        are skipped: the streets and parking lots inside the park come from the road/parking features (earthd
+        builds them with markings/stalls), not from a flat asphalt polygon over them."""
         try:
             parks = self.yandexosm.immersive_polygons(key, kind)
         except Exception:
@@ -1633,7 +1640,10 @@ class MapData:
         ids, geoms, cols, cx, cy = [], [], [], [], []
         for p in parks:
             layer = str(p.get("layer") or "")
-            area_type, cls, sub, surface = _park_surface_style(layer)
+            style = _park_surface_style(layer)
+            if style is None:
+                continue
+            area_type, cls, sub, surface = style
             outer = np.asarray(p["outer"], np.float64)
             if len(outer) < 3:
                 continue

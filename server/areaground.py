@@ -37,7 +37,7 @@ import mapcells
 
 log = logging.getLogger("earthd.areaground")
 
-VERSION = 2                     # (bump when the dataset's meaning or the material split changes)
+VERSION = 3                     # (bump when the dataset's meaning or the material split changes)
 ENV = "BNE_2GIS_AREAS"
 CELL = 0.005                    # degrees: the query grid (a block touches a handful of cells)
 

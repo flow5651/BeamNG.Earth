@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-9"          # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-10"         # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -98,6 +98,12 @@ RELEASE = "2gis-9"          # bump when the mapping below or the server's output
                             #    Immersive_park_polygon_* surfaces to land_use (paths/plazas as paving_stones,
                             #    roads/bike as asphalt, sand as beach, playgrounds as flowerbeds), so earthd
                             #    draws the park's own realistic paths, lawns and sand (areaground/areamesh).
+                            # 18 (2gis-10): the park surfaces keep subtype "land_use" (not a pedestrian plaza:
+                            #    surface.paint_plazas no longer paints them into the 1 m mask/photo as flat
+                            #    slabs; the textured areas mesh draws the paved ones), the Immersive road
+                            #    polygons are no longer turned into flat asphalt (earthd builds the streets and
+                            #    parking lots from the road/parking features inside the park), and the park
+                            #    polygons are de-duplicated across the cell's tiles.
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
@@ -612,6 +618,7 @@ class Reader:
         if got is not None:
             return got
         out = []
+        seen = set()
         for tile in server_tiles(key):
             body = self._disk_fetch(self.immersive_url(tile), self.immersive_path(tile), kind)
             doc = json.loads(body.decode("utf-8"))
@@ -626,9 +633,15 @@ class Reader:
                     if not poly or len(poly[0]) < 3:
                         continue
                     outer = np.asarray(poly[0], np.float64)
+                    layer = str(p.get("layer") or "")
+                    # the cell spans two server rows and the server returns a polygon crossing the edge whole
+                    # in both tiles: keep it once (the same layer and outline rounded to ~10 cm)
+                    dedup = (layer, len(outer), np.round(outer, 6).tobytes())
+                    if dedup in seen:
+                        continue
+                    seen.add(dedup)
                     holes = [np.asarray(h, np.float64) for h in poly[1:] if len(h) >= 3]
-                    out.append({"outer": outer, "holes": holes,
-                                "layer": str(p.get("layer") or ""),
+                    out.append({"outer": outer, "holes": holes, "layer": layer,
                                 "bbox": [float(outer[:, 0].min()), float(outer[:, 1].min()),
                                          float(outer[:, 0].max()), float(outer[:, 1].max())]})
         with self._memo_lock:
