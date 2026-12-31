@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-10"         # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-11"         # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -104,6 +104,9 @@ RELEASE = "2gis-10"         # bump when the mapping below or the server's output
                             #    polygons are no longer turned into flat asphalt (earthd builds the streets and
                             #    parking lots from the road/parking features inside the park), and the park
                             #    polygons are de-duplicated across the cell's tiles.
+                            # 19 (2gis-11): sidewalks along the park's streets (Pedestrian_road footway inside
+                            #    the Immersive road polygons) stay in the OSM stream too — only the park's own
+                            #    paths (walk: path) are left to the Immersive surfaces.
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
