@@ -21,23 +21,25 @@ export const NONE = 0
 export const GRASS = 1
 export const PAVERS = 2
 export const ASPHALT = 3
+export const SAND = 4
 
 const RE_GRASS = /grass|lawn|golf/i
 const RE_PAVERS = /paver|brick|cobble|sett|plaza/i
 const RE_ASPHALT = /asphalt/i
+const RE_SAND = /sand|beach/i
 
 /** The material name (surface.py MATERIALS, e.g. "bngEarthGroundGrass") -> its detail group. Pure. */
 export function groupOf(name) {
   const n = String(name || '')
-  if (/bunker|sand|beach/i.test(n)) return NONE
+  if (/bunker|sand|beach/i.test(n)) return RE_SAND.test(n) && !/bunker/i.test(n) ? SAND : NONE
   if (RE_PAVERS.test(n)) return PAVERS
   if (RE_ASPHALT.test(n)) return ASPHALT
   if (RE_GRASS.test(n)) return GRASS
   return NONE
 }
 
-/** The block's masks packed into one weight texture: one RGB sample per terrain sample, r = the share
- * of GRASS, g = PAVERS, b = ASPHALT (a byte each), row 0 = south (the ground geometry's v = 0). A later
+/** The block's masks packed into one weight texture: one RGBA sample per terrain sample, r = the share
+ * of GRASS, g = PAVERS, b = ASPHALT, a = SAND (a byte each), row 0 = south (the ground geometry's v = 0). A later
  * material over an earlier one wins (the game's layer order: a 2GIS square over the land cover), so a
  * sample carries exactly one material. `cover`, when given (row 0 = south, 1 = a vector area there),
  * clears every group: those samples are drawn as the area polygons' meshes instead. `load(path)` gives
@@ -55,20 +57,20 @@ export async function packMasks(layers, materials, load, cover) {
     if (img.width === w && img.height === h) parts.push({ values: img.values, ch: groups[i] - 1 })
   }
   if (!w || !parts.length) return null
-  const masks = [new Uint8Array(w * h), new Uint8Array(w * h), new Uint8Array(w * h)]
+  const masks = [new Uint8Array(w * h), new Uint8Array(w * h), new Uint8Array(w * h), new Uint8Array(w * h)]
   for (const { values, ch } of parts) {        // (the block's order: a later material wins)
     const own = masks[ch]
     for (let y = 0; y < h; y++) {              // (the PNG's row 0 is north; the texture's is south)
       const dst = (h - 1 - y) * w, src = y * w
       for (let x = 0; x < w; x++) if (values[src + x] > 127) {
         const k = dst + x
-        masks[0][k] = masks[1][k] = masks[2][k] = 0
+        masks[0][k] = masks[1][k] = masks[2][k] = masks[3][k] = 0
         own[k] = 1
       }
     }
   }
-  const data = new Uint8Array(w * h * 4)      // r = grass, g = pavers, b = asphalt, a unused
-  for (let ch = 0; ch < 3; ch++) {
+  const data = new Uint8Array(w * h * 4)      // r = grass, g = pavers, b = asphalt, a = sand
+  for (let ch = 0; ch < 4; ch++) {
     const own = masks[ch]
     for (let i = 0; i < w * h; i++) {
       data[i * 4 + ch] = (!cover || !cover[i]) && own[i] ? 255 : 0
@@ -147,6 +149,18 @@ function paversCanvas() {
   return c
 }
 
+function sandCanvas() {
+  const c = canvas(), g = c.getContext('2d')
+  g.fillStyle = '#c9b98f'; g.fillRect(0, 0, SIZE, SIZE)
+  speckle(g, SIZE, 34)
+  for (let k = 0; k < 900; k++) {                     // grains
+    const s = 170 + Math.random() * 55
+    g.fillStyle = `rgba(${s | 0},${(s - 12) | 0},${(s - 45) | 0},0.55)`
+    g.fillRect(Math.random() * SIZE, Math.random() * SIZE, 1 + Math.random() * 1.5, 1 + Math.random() * 1.5)
+  }
+  return c
+}
+
 function asphaltCanvas() {
   const c = canvas(), g = c.getContext('2d')
   g.fillStyle = '#3b3e41'; g.fillRect(0, 0, SIZE, SIZE)
@@ -168,17 +182,20 @@ function texOf(c) {
   return t
 }
 
-/** The three surface textures (made once per page). */
+/** The surface textures (made once per page). */
 export function details() {
   if (_made) return _made
-  _made = { grass: texOf(grassCanvas()), pavers: texOf(paversCanvas()), asphalt: texOf(asphaltCanvas()) }
+  _made = {
+    grass: texOf(grassCanvas()), pavers: texOf(paversCanvas()),
+    asphalt: texOf(asphaltCanvas()), sand: texOf(sandCanvas()),
+  }
   return _made
 }
 
-// m per repeat of each texture (the grain of a lawn, a slab, a road)
-export const TILE_M = { grass: 1.5, pavers: 1.8, asphalt: 4.0 }
+// m per repeat of each texture (the grain of a lawn, a slab, a road, a beach)
+export const TILE_M = { grass: 1.5, pavers: 1.8, asphalt: 4.0, sand: 2.0 }
 // how much of the ground the surface covers (1 = the photo is hidden, 0 = the photo only)
-export const COVER = { grass: 0.72, pavers: 0.82, asphalt: 0.5 }
+export const COVER = { grass: 0.72, pavers: 0.82, asphalt: 0.5, sand: 0.8 }
 
 /** The overlay material: the weight texture gives each sample's material (or a border's half-and-half
  * blend of two), and the surface paints its colour and texture over the ground the given share of the
@@ -196,28 +213,30 @@ export function overlayMaterial(weights) {
     shader.uniforms.uWeights = { value: weights }
     shader.uniforms.uPavers = { value: d.pavers }
     shader.uniforms.uAsphalt = { value: d.asphalt }
-    shader.uniforms.uTile = { value: new THREE.Vector3(TILE_M.grass, TILE_M.pavers, TILE_M.asphalt) }
-    shader.uniforms.uCover = { value: new THREE.Vector3(COVER.grass, COVER.pavers, COVER.asphalt) }
+    shader.uniforms.uSand = { value: d.sand }
+    shader.uniforms.uTile = { value: new THREE.Vector4(TILE_M.grass, TILE_M.pavers, TILE_M.asphalt, TILE_M.sand) }
+    shader.uniforms.uCover = { value: new THREE.Vector4(COVER.grass, COVER.pavers, COVER.asphalt, COVER.sand) }
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec2 vGroundXZ;')
       .replace('#include <begin_vertex>',
         '#include <begin_vertex>\n  vGroundXZ = (modelMatrix * vec4(transformed, 1.0)).xy;')
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
-        uniform sampler2D uWeights, uPavers, uAsphalt;
-        uniform vec3 uTile, uCover;
+        uniform sampler2D uWeights, uPavers, uAsphalt, uSand;
+        uniform vec4 uTile, uCover;
         varying vec2 vGroundXZ;`)
       .replace('#include <map_fragment>', `
-        // r = grass, g = pavers, b = asphalt (map is the grass texture, sampled by the material); the
-        // weights add up to at most one, and a border sample reads half of each, so the seam blends
-        vec3 w = texture2D(uWeights, vMapUv).rgb;
-        float total = w.r + w.g + w.b;
+        // r = grass, g = pavers, b = asphalt, a = sand (map is the grass texture, sampled by the material);
+        // the weights add up to at most one, and a border sample reads half of each, so the seam blends
+        vec4 w = texture2D(uWeights, vMapUv);
+        float total = w.r + w.g + w.b + w.a;
         diffuseColor = vec4(0.0);
         if (total > 0.001) {
           vec3 c = w.r * texture2D(map, vGroundXZ / uTile.x).rgb
                  + w.g * texture2D(uPavers, vGroundXZ / uTile.y).rgb
-                 + w.b * texture2D(uAsphalt, vGroundXZ / uTile.z).rgb;
-          float cover = (w.r * uCover.x + w.g * uCover.y + w.b * uCover.z) / total;
+                 + w.b * texture2D(uAsphalt, vGroundXZ / uTile.z).rgb
+                 + w.a * texture2D(uSand, vGroundXZ / uTile.w).rgb;
+          float cover = (w.r * uCover.x + w.g * uCover.y + w.b * uCover.z + w.a * uCover.w) / total;
           diffuseColor = vec4(c / total, cover * min(total, 1.0));
         }`)
   }

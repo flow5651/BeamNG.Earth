@@ -438,9 +438,9 @@ class LandUseParkFilterTest(unittest.TestCase):
         park_outer = self._rect(53.0, 56.0, 53.01, 56.01)
         parks = [{"outer": park_outer, "holes": [], "bbox": [53.0, 56.0, 53.01, 56.01]}]
         rings = [
-            self._rect(53.002, 56.002, 53.008, 56.008),   # 0: square inside the park
-            self._rect(53.004, 56.004, 53.006, 56.006),   # 1: flowerbed in a gap between the park surfaces
-            self._rect(52.995, 55.995, 53.015, 56.015),   # 2: big square enclosing the whole park
+            self._rect(53.002, 56.002, 53.008, 56.008),   # 0: square inside the park -> dropped
+            self._rect(53.004, 56.004, 53.006, 56.006),   # 1: flowerbed in a gap between the park surfaces stays (grass)
+            self._rect(52.995, 55.995, 53.015, 56.015),   # 2: big square enclosing the whole park -> dropped
             self._rect(53.02, 56.002, 53.03, 56.008),     # 3: parking outside the park stays
             self._rect(53.02, 56.02, 53.03, 56.03),       # 4: forest outside the park stays
         ]
@@ -450,13 +450,50 @@ class LandUseParkFilterTest(unittest.TestCase):
         md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": parks})()
         out, ok = md._drop_land_use_in_parks(KEY, feats, "demand")
         self.assertTrue(ok)
-        self.assertEqual(out.ids.tolist(), ["d", "e"])
+        self.assertEqual(out.ids.tolist(), ["b", "d", "e"])
         self.assertEqual(out.coord_off[-1], len(out.lonlat))
         # no parks in the cell: nothing is dropped
         md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": []})()
         kept, ok = md._drop_land_use_in_parks(KEY, feats, "demand")
         self.assertTrue(ok)
         self.assertEqual(kept.ids.tolist(), ["a", "b", "c", "d", "e"])
+
+    def test_immersive_park_surfaces_are_added_to_land_use(self):
+        parks = [
+            {"outer": self._rect(53.0, 56.0, 53.01, 56.01), "holes": [], "layer": "Immersive_park_polygon_pedestrian_stone",
+             "bbox": [53.0, 56.0, 53.01, 56.01]},
+            {"outer": self._rect(53.0, 56.0, 53.005, 56.005), "holes": [], "layer": "Immersive_park_polygon_pedestrian_asphalt",
+             "bbox": [53.0, 56.0, 53.005, 56.005]},
+            {"outer": self._rect(53.0, 56.0, 53.004, 56.004), "holes": [], "layer": "Immersive_park_polygon_road",
+             "bbox": [53.0, 56.0, 53.004, 56.004]},
+            {"outer": self._rect(53.0, 56.0, 53.003, 56.003), "holes": [], "layer": "Immersive_park_polygon_bike",
+             "bbox": [53.0, 56.0, 53.003, 56.003]},
+            {"outer": self._rect(53.0, 56.0, 53.002, 56.002), "holes": [], "layer": "Immersive_park_polygon_pedestrian_sand",
+             "bbox": [53.0, 56.0, 53.002, 56.002]},
+            {"outer": self._rect(53.0, 56.0, 53.001, 56.001), "holes": [], "layer": "Immersive_park_polygon_red",
+             "bbox": [53.0, 56.0, 53.001, 56.001]},
+        ]
+        feats = self._features(["yandex:1"], ["flowerbed"],
+                               [self._rect(53.02, 56.02, 53.03, 56.03)])
+        md = mapdata.MapData.__new__(mapdata.MapData)
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": parks})()
+        out = md._add_park_surfaces(KEY, feats, "demand")
+        self.assertEqual(len(out), 7)
+        self.assertEqual(out.ids[0], "yandex:1")       # existing features stay first (ids stay ascending)
+        at = [str(x) for x in out.attrs["area_type"]]
+        sf = [str(x) for x in out.attrs["surface"]]
+        cl = [str(x) for x in out.attrs["class"]]
+        self.assertEqual(at[1:], ["paved", "asphalt", "asphalt", "asphalt", "beach", "flowerbed"])
+        self.assertEqual(sf[1:], ["paving_stones", "asphalt", "asphalt", "asphalt", "", ""])
+        self.assertEqual(cl[1:], ["pedestrian", "pedestrian", "pedestrian", "pedestrian", "beach", "flowerbed"])
+        # a feature with holes keeps them as rings of its polygon
+        hole = [{"outer": self._rect(53.0, 56.0, 53.01, 56.01),
+                 "holes": [self._rect(53.002, 56.002, 53.004, 56.004)],
+                 "layer": "Immersive_park_polygon_pedestrian_stone", "bbox": [53.0, 56.0, 53.01, 56.01]}]
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": hole})()
+        got = md._add_park_surfaces(KEY, feats, "demand")
+        ring_off = np.asarray(got.ring_off)
+        self.assertEqual(int(ring_off[-1] - ring_off[-2]), 2)
 
     def test_unavailable_parks_keep_the_land_use(self):
         feats = self._features(["a"], ["pedestrian"],

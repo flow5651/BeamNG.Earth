@@ -12,6 +12,7 @@ the viewer already shows (the beamng repo's `src/sources/twogis/features.mjs`):
     green/forest/lawn/flowerbed/park/wood/football/tennis/sportGround -> GRASS   (grass, 3D grass)
     paved/square                                                     -> PAVERS  (paver tiles)
     asphalt                                                          -> ASPHALT
+    beach/sand                                                       -> SAND    (sand texture/mask)
 
 The grass is painted into the layer maps; the paved areas are not (surface.paint_ground_pads paints
 them only to identify the samples, then puts them back to the land cover): they are drawn from their
@@ -36,19 +37,20 @@ import mapcells
 
 log = logging.getLogger("earthd.areaground")
 
-VERSION = 1                     # (bump when the dataset's meaning or the material split changes)
+VERSION = 2                     # (bump when the dataset's meaning or the material split changes)
 ENV = "BNE_2GIS_AREAS"
 CELL = 0.005                    # degrees: the query grid (a block touches a handful of cells)
 
 # The provider's areaType (features.mjs `AREA_TYPES`) -> the block's material group. A group
-# maps to surface.MATERIALS by name in surface.paint_ground_pads (GRASS, PAVERS, ASPHALT); a
-# provider type absent here (beach, embankment, the coloured playgrounds, water) leaves the
-# land cover alone.
+# maps to surface.MATERIALS by name in surface.paint_ground_pads (GRASS, PAVERS, ASPHALT, SAND);
+# a provider type absent here (embankment, the coloured playgrounds, water) leaves the land
+# cover alone.
 GRASS = frozenset({"green", "forest", "lawn", "flowerbed", "park", "wood",
                    "football", "tennis", "sportGround"})
 PAVERS = frozenset({"paved", "square"})
 ASPHALT = frozenset({"asphalt"})
-GROUPS = (("grass", GRASS), ("pavers", PAVERS), ("asphalt", ASPHALT))
+SAND = frozenset({"beach", "sand"})
+GROUPS = (("grass", GRASS), ("pavers", PAVERS), ("asphalt", ASPHALT), ("sand", SAND))
 _GROUP_OF = {t.lower(): name for name, types in GROUPS for t in types}
 
 _lock = threading.Lock()
@@ -117,13 +119,13 @@ def _load():
     global _loaded
     p = _default_path()
     sig = _signature(p)
-    empty = {"grass": [], "pavers": [], "asphalt": []}
+    empty = {"grass": [], "pavers": [], "asphalt": [], "sand": []}
     if sig is None:
         return None, empty, [], {}
     with _lock:
         if _loaded is not None and _loaded[0] == sig:
             return _loaded
-    groups = {"grass": [], "pavers": [], "asphalt": []}
+    groups = {"grass": [], "pavers": [], "asphalt": [], "sand": []}
     try:
         with open(p, encoding="utf-8") as f:
             data = json.load(f)
@@ -138,7 +140,7 @@ def _load():
                 groups[group].append((min(ys), min(xs), max(ys), max(xs), ring))
     except Exception as e:          # (a broken file: the feature is off, never the block)
         log.warning("2GIS areas %s: %s: %s (off)", p, type(e).__name__, e)
-        groups = {"grass": [], "pavers": [], "asphalt": []}
+        groups = {"grass": [], "pavers": [], "asphalt": [], "sand": []}
     flat, grid = [], {}
     for name, items in groups.items():
         for it in items:
@@ -151,8 +153,8 @@ def _load():
                     grid.setdefault((r, c), []).append(n)
     with _lock:
         _loaded = (sig, groups, flat, grid)
-    log.info("2GIS areas: %d grass, %d pavers, %d asphalt rings from %s",
-             len(groups["grass"]), len(groups["pavers"]), len(groups["asphalt"]), p)
+    log.info("2GIS areas: %d grass, %d pavers, %d asphalt, %d sand rings from %s",
+             len(groups["grass"]), len(groups["pavers"]), len(groups["asphalt"]), len(groups["sand"]), p)
     return _loaded
 
 
@@ -253,9 +255,9 @@ def signature(md=None):
 
 
 def pads(la0, la1, lo0, lo1, md=None, on_missing=None, kind="background"):
-    """{"grass": [(lat (k,), lon (k,))], "pavers": [...], "asphalt": [...]} of the rings whose boxes reach
-    the box (degrees). Never raises: a missing or broken dataset is simply no pads."""
-    out = {"grass": [], "pavers": [], "asphalt": []}
+    """{"grass": [(lat (k,), lon (k,))], "pavers": [...], "asphalt": [...], "sand": [...]} of the rings whose
+    boxes reach the box (degrees). Never raises: a missing or broken dataset is simply no pads."""
+    out = {"grass": [], "pavers": [], "asphalt": [], "sand": []}
     for name, it in _items(la0, la1, lo0, lo1, md=md, on_missing=on_missing, kind=kind):
         out[name].append(_arrays(it[4]))
     return out

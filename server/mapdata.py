@@ -675,6 +675,26 @@ def _convex_hull(points):
     return np.asarray(lo[:-1] + up[:-1], np.float64)
 
 
+def _park_surface_style(layer):
+    """(area_type, class, subtype, surface) for a 2GIS Immersive_park_polygon_* layer as earthd's land_use reads
+    them: paved paths/squares carry surface=paving_stones (areaground pavers + vector mesh), roads/bike paths
+    asphalt, the beach sand, playgrounds/sport lawns (flowerbed/football/tennis -> grass)."""
+    l = str(layer or "").strip().lower()
+    if "pedestrian_stone" in l or "pedestrian_gravel" in l or "pedestrian_wood" in l:
+        return "paved", "pedestrian", "pedestrian", "paving_stones"
+    if "pedestrian_asphalt" in l or l.endswith("_road") or "_bike" in l:
+        return "asphalt", "pedestrian", "pedestrian", "asphalt"
+    if "pedestrian_sand" in l or "beach" in l:
+        return "beach", "beach", "land_use", ""
+    if "football" in l:
+        return "football", "pitch", "land_use", ""
+    if "tennis" in l:
+        return "tennis", "pitch", "land_use", ""
+    if l.startswith("immersive_park_polygon_"):
+        return "flowerbed", "flowerbed", "land_use", ""      # playground colours: park lawn/flowerbed
+    return "park", "park", "land_use", ""
+
+
 def _without_features(f, keep):
     """A copy of the mapgeom.Features f keeping only the features where keep (bool, len(f)) is True."""
     keep = np.asarray(keep, bool)
@@ -1537,11 +1557,13 @@ class MapData:
         return _without_features(feats, ~drop), True
 
     def _drop_land_use_in_parks(self, key, feats, kind="demand"):
-        """(feats, ok): 2GIS land-use areas (Pedestrian_quarter squares, flowerbeds, parkings, ...) that lie in a
-        2GIS Immersive_* park are removed — the park is drawn by the scene backend (Immersive_* surfaces and
-        markings), and earthd was building a second paving square / flowerbeds on top of it. The park footprint
-        is the convex hull of its Immersive_* polygons: the ordinary 2GIS areas may sit inside the park holes
-        (between the surfaces), so testing the surface polygons alone misses them. ok=False when the park
+        """(feats, ok): ordinary 2GIS paved areas (Pedestrian_quarter squares, area_type paved/square) that lie in
+        a 2GIS Immersive_* park are removed — the detailed park paths/plazas come from the Immersive_* polygons
+        (mapdata._add_park_surfaces), and the ordinary square would pave the whole park including its lawns.
+        Flowerbeds, lawns, forest and parking stay: they are real park/garden areas (grass/al asphalt in earthd).
+        The park footprint is the convex hull of its Immersive_* polygons (the ordinary areas may sit in the
+        gaps between the surfaces); a feature is only tested when its box reaches the park polygons (a few tens
+        of metres), so a city square between two distant park clusters is not caught. ok=False when the park
         polygons could not be fetched (the features are kept for now)."""
         if feats is None or len(feats) == 0:
             return feats, True
@@ -1556,16 +1578,30 @@ class MapData:
         hull = _convex_hull(np.vstack([p["outer"] for p in parks]))
         if len(hull) < 3:
             return feats, True
+        boxes = np.asarray([p["bbox"] for p in parks], np.float64)
+        margin_lon, margin_lat = 0.001, 0.0005      # ~60 m: a park feature may sit in a gap of the surfaces
+        at_col = feats.attrs.get("area_type")
+        cls_col = feats.attrs.get("class")
         drop = np.zeros(len(feats), bool)
         for i in range(len(feats)):
+            at = str(at_col[i]).strip().lower() if at_col is not None and at_col[i] is not None else ""
+            cls = str(cls_col[i]).strip().lower() if cls_col is not None and cls_col[i] is not None else ""
+            if at not in ("square", "paved") and cls not in ("pedestrian", "plaza"):
+                continue
+            parts = [p for p in feats.parts(i) if p and len(p[0]) >= 3]
+            if not parts:
+                continue
+            rings = [np.asarray(p[0], np.float64) for p in parts]
+            xs = np.concatenate([r[:, 0] for r in rings])
+            ys = np.concatenate([r[:, 1] for r in rings])
+            x0, x1, y0, y1 = float(xs.min()), float(xs.max()), float(ys.min()), float(ys.max())
+            near = ((boxes[:, 2] >= x0 - margin_lon) & (boxes[:, 0] <= x1 + margin_lon)
+                    & (boxes[:, 3] >= y0 - margin_lat) & (boxes[:, 1] <= y1 + margin_lat))
+            if not near.any():
+                continue
             centroid_inside = False
             hit = total = 0
-            for part in feats.parts(i):
-                if not part or len(part[0]) == 0:
-                    continue
-                ring = np.asarray(part[0], np.float64)
-                if len(ring) < 3:
-                    continue
+            for ring in rings:
                 cx = float(ring[:-1, 0].mean()) if len(ring) > 1 else float(ring[0, 0])
                 cy = float(ring[:-1, 1].mean()) if len(ring) > 1 else float(ring[0, 1])
                 if _point_in_ring(cx, cy, hull):
@@ -1581,6 +1617,50 @@ class MapData:
         if not drop.any():
             return feats, True
         return _without_features(feats, ~drop), True
+
+    def _add_park_surfaces(self, key, feats, kind="demand"):
+        """feats with the 2GIS Immersive_* park surfaces added as synthetic land_use Features: pedestrian stone/
+        gravel/wood -> paved (surface paving_stones), asphalt/road/bike -> asphalt, sand -> beach, grass/sport/
+        playgrounds -> flowerbed/football/tennis. areaground/areamesh stream the paved ones as textured vector
+        meshes (pavers/asphalt) and paint the grass/sand into the terrain masks, so earthd draws the park's own
+        paths, lawns and sand realistically instead of the flat 2GIS scene overlay."""
+        try:
+            parks = self.yandexosm.immersive_polygons(key, kind)
+        except Exception:
+            return feats
+        if not parks:
+            return feats
+        ids, geoms, cols, cx, cy = [], [], [], [], []
+        for p in parks:
+            layer = str(p.get("layer") or "")
+            area_type, cls, sub, surface = _park_surface_style(layer)
+            outer = np.asarray(p["outer"], np.float64)
+            if len(outer) < 3:
+                continue
+            rings = [outer] + [np.asarray(h, np.float64) for h in p.get("holes") or () if len(h) >= 3]
+            ids.append(f"~park:{len(ids):06d}")
+            geoms.append((mapgeom.POLYGON, [rings]))
+            cols.append((layer, area_type, cls, sub, surface))
+            cx.append(float(outer[:, 0].mean())); cy.append(float(outer[:, 1].mean()))
+        if not ids:
+            return feats
+        f = mapgeom.build("land_use", np.asarray(ids), geoms)
+        n = len(ids)
+        f.attrs = {
+            "subtype": mapgeom.text_column([c[3] for c in cols]),
+            "class": mapgeom.text_column([c[2] for c in cols]),
+            "name": mapgeom.text_column([""] * n),
+            "src_dataset": mapgeom.text_column(["2gis"] * n),
+            "src_record": mapgeom.text_column([c[0] for c in cols]),
+            "surface": mapgeom.text_column([c[4] for c in cols]),
+            "area_type": mapgeom.text_column([c[1] for c in cols]),
+            "tags": mapgeom.text_column(["{}"] * n),
+            "level": mapgeom.float_column([np.nan] * n),
+            "elevation": mapgeom.float_column([np.nan] * n),
+            "cx": mapgeom.float_column(cx),
+            "cy": mapgeom.float_column(cy),
+        }
+        return mapgeom.concat(feats, f) if feats is not None and len(feats) else f
 
     def _build(self, key, layer, kind):
         """(content arrays, provenance record or None) of one layer, from the sources (or their CIP cell: the same
@@ -1682,7 +1762,9 @@ class MapData:
         if len(feats) == 0:
             return None
         if layer == "land_use" and getattr(self, "yandexosm", None) is not None:
-            feats, _parks_ok = self._drop_land_use_in_parks(key, feats, kind)
+            feats, parks_ok = self._drop_land_use_in_parks(key, feats, kind)
+            if parks_ok:
+                feats = self._add_park_surfaces(key, feats, kind)
         ox, oy = mapcells.owner(feats.attrs.get("cx", np.zeros(0)), feats.attrs.get("cy", np.zeros(0)), key.z)
         feats.own = (ox == key.x) & (oy == key.y)
         if feats.clipped is not None:

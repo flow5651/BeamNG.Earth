@@ -1317,8 +1317,8 @@ FRONTAGE_GRASS_PREFIX = FRONTAGE_PAD_PREFIX + "grass:"
 # 2GIS areas (areaground.py) are painted after the roads: a pedestrian polygon may turn the bare land cover
 # (or a lawn) into pavers, but never paint over a road, setts or an already-paved lot. Areas may paint over
 # each other (grass over pavers, pavers over grass): areaground.ordered draws the narrower polygon last.
-AREA_KEEP = (DIRT, LAWN, DUSTY, GRASS, PAVERS, MUD)
-AREA_MATERIAL = {"grass": GRASS, "pavers": PAVERS, "asphalt": ASPHALT}
+AREA_KEEP = (DIRT, LAWN, DUSTY, GRASS, PAVERS, MUD, SAND)
+AREA_MATERIAL = {"grass": GRASS, "pavers": PAVERS, "asphalt": ASPHALT, "sand": SAND}
 
 
 def paint_pads(idx, lat, lon, pads):

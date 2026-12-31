@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-8"          # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-9"          # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -93,6 +93,11 @@ RELEASE = "2gis-8"          # bump when the mapping below or the server's output
                             #    mapdata's land_use filter over the park footprint): earthd was paving the
                             #    whole park as a huge plaza and painting flowerbeds over the scene's
                             #    immersive park surfaces.
+                            # 17 (2gis-9): only the ordinary 2GIS paved areas (Pedestrian_quarter squares) are
+                            #    skipped; flowerbeds/lawns stay (grass in the park). mapdata adds the
+                            #    Immersive_park_polygon_* surfaces to land_use (paths/plazas as paving_stones,
+                            #    roads/bike as asphalt, sand as beach, playgrounds as flowerbeds), so earthd
+                            #    draws the park's own realistic paths, lawns and sand (areaground/areamesh).
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 
@@ -623,6 +628,7 @@ class Reader:
                     outer = np.asarray(poly[0], np.float64)
                     holes = [np.asarray(h, np.float64) for h in poly[1:] if len(h) >= 3]
                     out.append({"outer": outer, "holes": holes,
+                                "layer": str(p.get("layer") or ""),
                                 "bbox": [float(outer[:, 0].min()), float(outer[:, 1].min()),
                                          float(outer[:, 0].max()), float(outer[:, 1].max())]})
         with self._memo_lock:

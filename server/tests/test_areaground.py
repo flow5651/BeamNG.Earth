@@ -74,10 +74,11 @@ class AreaGroundStreamTest(unittest.TestCase):
             ("square", enu_ring(2, 2, 4, 4)),
             ("asphalt", enu_ring(4, 0, 6, 2)),
             ("paved", enu_ring(4, 2, 6, 4)),          # (Immersive_park_polygon_pedestrian_stone)
-            ("beach", enu_ring(6, 0, 8, 2)),          # (left to the land cover)
+            ("beach", enu_ring(6, 0, 8, 2)),          # (Immersive_park_polygon_pedestrian_sand)
         ])
         pads = areaground.pads(*BOX, md=md)
-        self.assertEqual((len(pads["grass"]), len(pads["pavers"]), len(pads["asphalt"])), (2, 3, 1))
+        self.assertEqual((len(pads["grass"]), len(pads["pavers"]), len(pads["asphalt"]), len(pads["sand"])),
+                         (2, 3, 1, 1))
         self.assertTrue(all(layer == "land_use" for _, layer in md.asked))
 
     def test_missing_land_use_cell_is_reported_not_fatal(self):
