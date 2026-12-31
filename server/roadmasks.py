@@ -18,12 +18,15 @@ the lawn GRASS and the road asphalt at the measured width.
 
 The file is read once per process (path, mtime, size) and the profiles are pure functions
 of it; `signature()` is part of the disk block cache keys so a rebuilt dataset repaints.
+The intersections and filters are vectorised over the stations (a block has hundreds of
+roads: the Python per-station loops took ~18 s of a block's road paint).
 """
 import json
 import logging
 import math
 import os
 import threading
+import warnings
 from collections import OrderedDict
 
 import numpy as np
@@ -44,10 +47,11 @@ LAWN_GAP_M = 1.5                # m the lawn strip may start beyond the carriage
 GOST_WALK_M = 2.0               # Russian standard sidewalk width (the beamng contours' sidewalk_default_width_m)
 PROFILE_STEP_M = 1.0
 EXTEND_M = 25.0                 # m a vertex just outside a covered span takes the nearest measured width
-CACHE_KEPT = 1024
+CACHE_KEPT = 2048
 
 _lock = threading.Lock()
 _loaded = None                  # (signature, surfaces, lawns, grid) once per process
+_bbox = None                    # (lo0, la0, lo1, la1) of every mask polygon, for the early out far from the data
 _cache = OrderedDict()          # geometry key -> profile (see profile)
 
 
@@ -116,8 +120,14 @@ def _poly(rings):
         return None
     a = np.concatenate(a_list, axis=0)
     e = np.concatenate(e_list, axis=0)
+    bx = a[:, 0]
+    by = a[:, 1]
+    ex2 = bx + e[:, 0]
+    ey2 = by + e[:, 1]
     box = (float(allp[:, 0].min()), float(allp[:, 1].min()), float(allp[:, 0].max()), float(allp[:, 1].max()))
-    return {"a": a, "e": e, "origin": (lo0, la0), "kx": kx, "ky": ky, "bbox": box}
+    return {"a": a, "e": e, "origin": (lo0, la0), "kx": kx, "ky": ky, "bbox": box,
+            "ex0": np.minimum(bx, ex2), "ex1": np.maximum(bx, ex2),
+            "ey0": np.minimum(by, ey2), "ey1": np.maximum(by, ey2)}
 
 
 def _cell(lon, lat):
@@ -127,7 +137,7 @@ def _cell(lon, lat):
 def _load():
     """(signature, surfaces, lawns, grid) once per file (path, mtime, size). surfaces/lawns: lists of
     _poly dicts; grid: (lon cell, lat cell) -> (surface indices, lawn indices)."""
-    global _loaded
+    global _loaded, _bbox
     p = _default_path()
     sig = _signature(p)
     if sig is None:
@@ -167,6 +177,9 @@ def _load():
                 for r in range(r0, r1 + 1):
                     slot = grid.setdefault((c, r), ([], []))
                     slot[kind].append(i)
+    boxes = [poly["bbox"] for poly in surfaces + lawns]
+    _bbox = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+             max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
     with _lock:
         _loaded = (sig, surfaces, lawns, grid)
     log.info("road width masks: %d road polygons, %d lawn polygons from %s", len(surfaces), len(lawns), p)
@@ -199,122 +212,176 @@ def _candidates(loaded, kind, lo0, la0, lo1, la1, margin_m):
     return out
 
 
-def _station_intersections(polys, lon_s, lat_s, nx_s, ny_s, max_abs):
-    """Per polygon, per station (lon_s, lat_s, unit normal nx_s/ny_s in east/north metres) the
-    list of tau values (metres along the normal) where the perpendicular line crosses its edges."""
-    per_poly = []
-    if not polys:
-        return per_poly
-    for poly in polys:
-        out = [[] for _ in range(len(lon_s))]
-        plo0, pla0 = poly["origin"]
-        pkx, pky = poly["kx"], poly["ky"]
-        px = (lon_s - plo0) * pkx
-        py = (lat_s - pla0) * pky
+def _poly_chunks(poly, lon_s, lat_s, nx_s, ny_s, max_abs):
+    """Yield (stations index array, tau matrix (r, edges), hit matrix (r, edges)) of the polygon's
+    edges crossed by the perpendicular lines of the stations in its local metric box."""
+    plo0, pla0 = poly["origin"]
+    pkx, pky = poly["kx"], poly["ky"]
+    px = (lon_s - plo0) * pkx
+    py = (lat_s - pla0) * pky
+    pb = poly["bbox"]
+    bx0 = (pb[0] - plo0) * pkx - max_abs
+    bx1 = (pb[2] - plo0) * pkx + max_abs
+    by0 = (pb[1] - pla0) * pky - max_abs
+    by1 = (pb[3] - pla0) * pky + max_abs
+    near = (px >= bx0) & (px <= bx1) & (py >= by0) & (py <= by1)
+    idx = np.flatnonzero(near)
+    if len(idx) == 0:
+        return
+    # only the polygon's edges that reach the stations' box (a big surface polygon has ~1000 edges,
+    # a road sees a few dozen of them)
+    sx0 = float(px[idx].min()) - max_abs
+    sx1 = float(px[idx].max()) + max_abs
+    sy0 = float(py[idx].min()) - max_abs
+    sy1 = float(py[idx].max()) + max_abs
+    em = (poly["ex1"] >= sx0) & (poly["ex0"] <= sx1) & (poly["ey1"] >= sy0) & (poly["ey0"] <= sy1)
+    if not em.any():
+        return
+    if em.all():
         ax, ay = poly["a"][:, 0], poly["a"][:, 1]
         ex, ey = poly["e"][:, 0], poly["e"][:, 1]
-        pb = poly["bbox"]
-        bx0 = (pb[0] - plo0) * pkx - max_abs
-        bx1 = (pb[2] - plo0) * pkx + max_abs
-        by0 = (pb[1] - pla0) * pky - max_abs
-        by1 = (pb[3] - pla0) * pky + max_abs
-        near = (px >= bx0) & (px <= bx1) & (py >= by0) & (py <= by1)
-        idx = np.flatnonzero(near)
-        if len(idx) == 0:
-            per_poly.append(out)
-            continue
-        chunk = max(1, min(256, int(4_000_000 // max(1, len(ax)))))
-        for s0 in range(0, len(idx), chunk):
-            jj = idx[s0:s0 + chunk]
-            pxj, pyj = px[jj], py[jj]
-            nxj, nyj = nx_s[jj], ny_s[jj]
-            den = nxj[:, None] * ey[None, :] - nyj[:, None] * ex[None, :]
-            ok = np.abs(den) > 1e-12
-            sden = np.where(ok, den, 1.0)
-            apx = ax[None, :] - pxj[:, None]
-            apy = ay[None, :] - pyj[:, None]
-            tau = (apx * ey[None, :] - apy * ex[None, :]) / sden
-            u = (apx * nyj[:, None] - apy * nxj[:, None]) / sden
-            hit = ok & (u >= 0.0) & (u < 1.0) & (np.abs(tau) <= max_abs)
-            for r in range(len(jj)):
-                ts = tau[r][hit[r]]
-                if len(ts):
-                    out[int(jj[r])].extend(ts.tolist())
-        per_poly.append(out)
-    return per_poly
+    else:
+        ax, ay = poly["a"][em, 0], poly["a"][em, 1]
+        ex, ey = poly["e"][em, 0], poly["e"][em, 1]
+    chunk = max(1, min(256, int(4_000_000 // max(1, len(ax)))))
+    for s0 in range(0, len(idx), chunk):
+        jj = idx[s0:s0 + chunk]
+        pxj, pyj = px[jj], py[jj]
+        nxj, nyj = nx_s[jj], ny_s[jj]
+        den = nxj[:, None] * ey[None, :] - nyj[:, None] * ex[None, :]
+        ok = np.abs(den) > 1e-12
+        sden = np.where(ok, den, 1.0)
+        apx = ax[None, :] - pxj[:, None]
+        apy = ay[None, :] - pyj[:, None]
+        tau = (apx * ey[None, :] - apy * ex[None, :]) / sden
+        u = (apx * nyj[:, None] - apy * nxj[:, None]) / sden
+        hit = ok & (u >= 0.0) & (u < 1.0) & (np.abs(tau) <= max_abs)
+        yield jj, tau, hit
 
 
-def _width_at(per_poly, station, tol=ROAD_TOL_M):
-    """The carriageway width from the perpendicular intersections of every candidate polygon:
-    the interval holding the centreline, else the nearest within tol; None when none."""
-    best = None
-    for out in per_poly:
-        taus = out[station]
-        if len(taus) < 2:
-            continue
-        ts = np.sort(np.asarray(taus, np.float64))
-        m = len(ts) // 2
-        for j in range(m):
-            a, b = float(ts[2 * j]), float(ts[2 * j + 1])
-            if b - a < 0.2:
-                continue
-            dist = 0.0 if a <= 0.0 <= b else min(abs(a), abs(b))
-            if dist > tol:
-                continue
-            key = (dist, -(b - a))
-            if best is None or key < best[0]:
-                best = (key, b - a)
-    return None if best is None else best[1]
-
-
-def _lawn_intervals(per_poly, station):
-    out = []
-    for p in per_poly:
-        out.extend(_intervals_from_taus(p[station]))
-    return out
-
-
-def _lawn_at(intervals, h, side):
-    """The lawn width beside the carriageway edge h on side (+1 left / -1 right) from the
-    perpendicular intervals [(a, b)] along the left normal."""
-    best = 0.0
-    for a, b in intervals:
-        if side < 0:
-            a, b = -b, -a
-        if b <= h + 0.2:
-            continue
-        if a > h + LAWN_GAP_M:
-            continue
-        w = b - max(a, h)
-        if LAWN_MIN_M <= w <= LAWN_MAX_M and w > best:
-            best = w
-    return best
-
-
-def _intervals_from_taus(taus):
-    if len(taus) < 2:
-        return []
+def _intervals_of(taus):
     ts = np.sort(np.asarray(taus, np.float64))
     out = []
     for j in range(len(ts) // 2):
         a, b = float(ts[2 * j]), float(ts[2 * j + 1])
-        if b - a >= 0.1:
+        if b - a >= 0.2:
             out.append((a, b))
     return out
+
+
+def _width_stations(polys, lon_s, lat_s, nx_s, ny_s, max_abs, tol=ROAD_TOL_M):
+    """Carriageway width per station (NaN where none): the interval holding the centreline, else the
+    nearest within tol, widest on a tie; computed vectorised over stations and polygons."""
+    n = len(lon_s)
+    bd = np.full(n, np.inf)
+    bw = np.zeros(n)
+    for poly in polys:
+        for jj, tau, hit in _poly_chunks(poly, lon_s, lat_s, nx_s, ny_s, max_abs):
+            cnt = hit.sum(axis=1)
+            m2 = cnt == 2
+            if m2.any():
+                r = np.flatnonzero(m2)
+                h2 = hit[r]
+                t = tau[r]
+                a = np.where(h2, t, np.inf).min(axis=1)
+                b = np.where(h2, t, -np.inf).max(axis=1)
+                w = b - a
+                dist = np.where((a <= 0.0) & (0.0 <= b), 0.0, np.minimum(np.abs(a), np.abs(b)))
+                ok = (w >= 0.2) & (dist <= tol)
+                if ok.any():
+                    gj = jj[r]
+                    cur_d, cur_w = bd[gj], bw[gj]
+                    better = ok & ((dist < cur_d) | ((dist == cur_d) & (w > cur_w)))
+                    if better.any():
+                        gb = gj[better]
+                        bd[gb] = dist[better]
+                        bw[gb] = w[better]
+            if (cnt > 2).any():
+                for r in np.flatnonzero(cnt > 2):
+                    ivs = _intervals_of(tau[r][hit[r]])
+                    best = None
+                    for a, b in ivs:
+                        dist = 0.0 if a <= 0.0 <= b else min(abs(a), abs(b))
+                        if dist > tol:
+                            continue
+                        key = (dist, -(b - a))
+                        if best is None or key < best[0]:
+                            best = (key, b - a)
+                    if best is not None:
+                        gj = int(jj[r])
+                        d, w = best[0][0], best[1]
+                        if d < bd[gj] or (d == bd[gj] and w > bw[gj]):
+                            bd[gj] = d
+                            bw[gj] = w
+    out = np.full(n, np.nan)
+    ok = np.isfinite(bd)
+    out[ok] = bw[ok]
+    return out
+
+
+def _lawn_stations(polys, lon_s, lat_s, nx_s, ny_s, max_abs, h_st):
+    """Lawn widths per side (+1 left, -1 right) at the stations: the widest strip that starts at the
+    carriageway edge h_st (up to LAWN_GAP_M beyond it) and is LAWN_MIN..LAWN_MAX m wide."""
+    n = len(lon_s)
+    left = np.zeros(n)
+    right = np.zeros(n)
+    for poly in polys:
+        for jj, tau, hit in _poly_chunks(poly, lon_s, lat_s, nx_s, ny_s, max_abs):
+            cnt = hit.sum(axis=1)
+            m2 = cnt == 2
+            if m2.any():
+                r = np.flatnonzero(m2)
+                h2 = hit[r]
+                t = tau[r]
+                a = np.where(h2, t, np.inf).min(axis=1)
+                b = np.where(h2, t, -np.inf).max(axis=1)
+                gj = jj[r]
+                h = h_st[gj]
+                for side in (1, -1):
+                    if side < 0:
+                        sa, sb = -b, -a
+                    else:
+                        sa, sb = a, b
+                    w = sb - np.maximum(sa, h)
+                    cond = (sb > h + 0.2) & (sa <= h + LAWN_GAP_M) & (w >= LAWN_MIN_M) & (w <= LAWN_MAX_M)
+                    if cond.any():
+                        dst = left if side > 0 else right
+                        cur = dst[gj]
+                        upd = cond & (w > cur)
+                        if upd.any():
+                            dst[gj[upd]] = w[upd]
+            if (cnt > 2).any():
+                for r in np.flatnonzero(cnt > 2):
+                    gj = int(jj[r])
+                    h = float(h_st[gj])
+                    ivs = _intervals_of(tau[r][hit[r]])
+                    for side in (1, -1):
+                        best = 0.0
+                        for a, b in ivs:
+                            sa, sb = (a, b) if side > 0 else (-b, -a)
+                            if sb <= h + 0.2 or sa > h + LAWN_GAP_M:
+                                continue
+                            w = sb - max(sa, h)
+                            if LAWN_MIN_M <= w <= LAWN_MAX_M and w > best:
+                                best = w
+                        if best > 0.0:
+                            dst = left if side > 0 else right
+                            if best > dst[gj]:
+                                dst[gj] = best
+    return left, right
 
 
 def _rolling_median(vals, win):
     """Rolling nanmedian over a 1-D array ignoring NaN (NaN where the window holds no finite value)."""
     n = len(vals)
+    if n == 0 or win <= 1:
+        return np.asarray(vals, np.float64).copy()
     half = win // 2
-    out = np.full(n, np.nan)
-    for i in range(n):
-        a, b = max(0, i - half), min(n, i + half + 1)
-        seg = vals[a:b]
-        seg = seg[np.isfinite(seg)]
-        if len(seg):
-            out[i] = float(np.median(seg))
-    return out
+    pad = np.pad(np.asarray(vals, np.float64), (half, half), constant_values=np.nan)
+    W = np.lib.stride_tricks.sliding_window_view(pad, win)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(W, axis=1)
 
 
 def _fill_short_gaps(s, vals, gap_max):
@@ -365,7 +432,6 @@ def _sample_back(s_st, vals, s_orig):
         elif fin[k + 1] and abs(float(s_st[k + 1] - so)) < 1e-6:
             out[j] = vals[k + 1]
         else:
-            # inside a long gap left NaN: nearest measured station if close enough
             before = fin_idx[fin_idx < k]
             after = fin_idx[fin_idx > k]
             db = so - float(s_st[before[-1]]) if len(before) else float("inf")
@@ -408,6 +474,12 @@ def _profile_uncached(lon, lat, base_width):
     sig, surfaces, lawns, grid = loaded
     if sig is None or (not surfaces and not lawns):
         return prof
+    if _bbox is not None:
+        pad_lat = (MAX_HALF_M + LAWN_MAX_M) / 110540.0
+        pad_lon = (MAX_HALF_M + LAWN_MAX_M) / (111320.0 * max(math.cos(math.radians(float(lat.mean()))), 1e-6))
+        if (float(lon.max()) < _bbox[0] - pad_lon or float(lon.min()) > _bbox[2] + pad_lon
+                or float(lat.max()) < _bbox[1] - pad_lat or float(lat.min()) > _bbox[3] + pad_lat):
+            return prof
     lo0, la0 = float(lon.mean()), float(lat.mean())
     kx = 111320.0 * math.cos(math.radians(la0))
     ky = 110540.0
@@ -439,11 +511,7 @@ def _profile_uncached(lon, lat, base_width):
                            MAX_HALF_M)
     if road_idx:
         polys = [surfaces[i] for i in road_idx]
-        taus = _station_intersections(polys, lon_s, lat_s, nx, ny, MAX_HALF_M)
-        for j in range(len(ss)):
-            w = _width_at(taus, j)
-            if w is not None:
-                raw_st[j] = w
+        raw_st = _width_stations(polys, lon_s, lat_s, nx, ny, MAX_HALF_M)
         raw_st[raw_st > MAX_WIDTH_M] = np.nan
         raw_st[raw_st < MIN_WIDTH_M] = np.nan
         if np.isfinite(raw_st).any():
@@ -470,14 +538,9 @@ def _profile_uncached(lon, lat, base_width):
                                MAX_HALF_M + LAWN_MAX_M)
         if lawn_idx:
             polys = [lawns[i] for i in lawn_idx]
-            taus = _station_intersections(polys, lon_s, lat_s, nx, ny, MAX_HALF_M + LAWN_MAX_M)
             h_st = np.where(np.isfinite(raw_st), raw_st / 2.0, float(base_width) / 2.0)
-            for side in (1, -1):
-                vals = np.zeros(len(ss))
-                for j in range(len(ss)):
-                    iv = _lawn_intervals(taus, j)
-                    if iv:
-                        vals[j] = _lawn_at(iv, float(h_st[j]), side)
+            left, right = _lawn_stations(polys, lon_s, lat_s, nx, ny, MAX_HALF_M + LAWN_MAX_M, h_st)
+            for side, vals in ((1, left), (-1, right)):
                 vals[vals < LAWN_MIN_M] = 0.0
                 sm = _rolling_median(vals, 5)
                 sm[~np.isfinite(sm)] = 0.0
@@ -521,7 +584,8 @@ def active():
 
 def clear_cache():
     """Drop the in-process profile cache and dataset (tests, a rebuilt file)."""
-    global _loaded
+    global _loaded, _bbox
     with _lock:
         _cache.clear()
         _loaded = None
+        _bbox = None
