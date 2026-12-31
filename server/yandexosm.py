@@ -62,7 +62,7 @@ def _base_from_env():
 
 BASE = _base_from_env()
 ON = bool(BASE)
-RELEASE = "2gis-7"          # bump when the mapping below or the server's output changes (the cache folder is per release;
+RELEASE = "2gis-8"          # bump when the mapping below or the server's output changes (the cache folder is per release;
                             # 4: the provenance records now carry the datasets mapdata._cell_collect merges on;
                             # 5: the server's node ids are hashes of the coordinates (no cross-tile vertex mix-ups);
                             # 6: unique way ids (a building's contour line no longer replaces its polygon, which
@@ -88,6 +88,11 @@ RELEASE = "2gis-7"          # bump when the mapping below or the server's output
                             # 15 (2gis-7): the server's z14 .osm stream now carries the z15 Pedestrian_road*
                             #    walkways (sidewalks/stairs/bridges: 2GIS z14 has none), walk widths, and
                             #    park_footpath as highway=path (not detached sidewalk fragments).
+                            # 16 (2gis-8): regular 2GIS area layers (Pedestrian_quarter, Flowerbed_quarter,
+                            #    Internal_*) inside an Immersive_* park are skipped too (the .osm stream and
+                            #    mapdata's land_use filter over the park footprint): earthd was paving the
+                            #    whole park as a huge plaza and painting flowerbeds over the scene's
+                            #    immersive park surfaces.
 # The layers this source serves (the vector layers it can fill); landcover/canopy stay rasters from their own sources.
 LAYERS = ("roads", "buildings", "water", "land_use")
 

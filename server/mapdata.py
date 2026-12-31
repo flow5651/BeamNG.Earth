@@ -654,6 +654,27 @@ def _point_in_parks(x, y, parks):
     return False
 
 
+def _convex_hull(points):
+    """Выпуклая оболочка (монотонная цепочка) набора точек lon/lat (n, 2); CCW, без повтора первой."""
+    pts = sorted({(round(float(x), 7), round(float(y), 7)) for x, y in points})
+    if len(pts) <= 3:
+        return np.asarray(pts, np.float64)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lo, up = [], []
+    for q in pts:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0:
+            lo.pop()
+        lo.append(q)
+    for q in reversed(pts):
+        while len(up) >= 2 and cross(up[-2], up[-1], q) <= 0:
+            up.pop()
+        up.append(q)
+    return np.asarray(lo[:-1] + up[:-1], np.float64)
+
+
 def _without_features(f, keep):
     """A copy of the mapgeom.Features f keeping only the features where keep (bool, len(f)) is True."""
     keep = np.asarray(keep, bool)
@@ -1515,6 +1536,52 @@ class MapData:
             return feats, True
         return _without_features(feats, ~drop), True
 
+    def _drop_land_use_in_parks(self, key, feats, kind="demand"):
+        """(feats, ok): 2GIS land-use areas (Pedestrian_quarter squares, flowerbeds, parkings, ...) that lie in a
+        2GIS Immersive_* park are removed — the park is drawn by the scene backend (Immersive_* surfaces and
+        markings), and earthd was building a second paving square / flowerbeds on top of it. The park footprint
+        is the convex hull of its Immersive_* polygons: the ordinary 2GIS areas may sit inside the park holes
+        (between the surfaces), so testing the surface polygons alone misses them. ok=False when the park
+        polygons could not be fetched (the features are kept for now)."""
+        if feats is None or len(feats) == 0:
+            return feats, True
+        try:
+            parks = self.yandexosm.immersive_polygons(key, kind)
+        except Exception as e:
+            log.warning("mapdata %s %s: 2GIS immersive parks unavailable (%s: %s): land use kept",
+                        key, "land_use", type(e).__name__, e)
+            return feats, False
+        if not parks:
+            return feats, True
+        hull = _convex_hull(np.vstack([p["outer"] for p in parks]))
+        if len(hull) < 3:
+            return feats, True
+        drop = np.zeros(len(feats), bool)
+        for i in range(len(feats)):
+            centroid_inside = False
+            hit = total = 0
+            for part in feats.parts(i):
+                if not part or len(part[0]) == 0:
+                    continue
+                ring = np.asarray(part[0], np.float64)
+                if len(ring) < 3:
+                    continue
+                cx = float(ring[:-1, 0].mean()) if len(ring) > 1 else float(ring[0, 0])
+                cy = float(ring[:-1, 1].mean()) if len(ring) > 1 else float(ring[0, 1])
+                if _point_in_ring(cx, cy, hull):
+                    centroid_inside = True
+                a, b = ring[:-1], ring[1:]
+                for t in (0.25, 0.5, 0.75):
+                    pts = a + (b - a) * t
+                    for x, y in pts:
+                        total += 1
+                        if _point_in_ring(float(x), float(y), hull):
+                            hit += 1
+            drop[i] = centroid_inside or (total > 0 and hit / total >= 0.5)
+        if not drop.any():
+            return feats, True
+        return _without_features(feats, ~drop), True
+
     def _build(self, key, layer, kind):
         """(content arrays, provenance record or None) of one layer, from the sources (or their CIP cell: the same
         arrays)."""
@@ -1614,6 +1681,8 @@ class MapData:
             return None
         if len(feats) == 0:
             return None
+        if layer == "land_use" and getattr(self, "yandexosm", None) is not None:
+            feats, _parks_ok = self._drop_land_use_in_parks(key, feats, kind)
         ox, oy = mapcells.owner(feats.attrs.get("cx", np.zeros(0)), feats.attrs.get("cy", np.zeros(0)), key.z)
         feats.own = (ox == key.x) & (oy == key.y)
         if feats.clipped is not None:

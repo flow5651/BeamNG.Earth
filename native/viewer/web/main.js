@@ -307,7 +307,7 @@ world.on((ev, d) => {
 // --- layers ---
 // The panel's layer and rendering switches are remembered in this browser, so a reload keeps
 // them: { "<group>:<label>": boolean }. (Light and time has its own keys in daylight_ui.js.)
-const LAYERS_KEY = 'bnge-viewer-layers-v4'
+const LAYERS_KEY = 'bnge-viewer-layers-v5'
 let savedLayers = {}
 try {
   const v = JSON.parse(localStorage.getItem(LAYERS_KEY) || '{}')
@@ -326,7 +326,7 @@ const LAYERS = [
   ['layersWorld', 'Ground detail (earthd)', 'Painted ground, lawns, pavers, asphalt, parking lots and paved areas from the 2GIS map data', () => world.layers.nearGround, true],
   ['layersWorld', 'Roads and sidewalks (earthd)', 'Roads, sidewalks, intersections and bridges built by earthd from the 2GIS map data', () => world.layers.roads, true],
   ['layersWorld', 'Buildings, decks and point objects', 'Streamed 2GIS tiles and baked point-object models', () => world.layers.content, true],
-  ['layersResearch', 'Immersive park surfaces (2GIS)', '2GIS immersive park surfaces (pavers, asphalt, playgrounds), park paths and markings from the scene backend', () => research.ground, true],
+  ['layersResearch', 'Immersive park surfaces (2GIS)', '2GIS immersive park map overlay (pavers, asphalt, playgrounds, markings): flat map-style colours over the park, off by default', () => research.ground, false],
   ['layersResearch', 'Rivers and water', 'Rivers, ponds and water bodies from the scene cells', () => research.water, true],
   ['layersResearch', 'Our road signs', 'Panorama signs: faces, mounts, traffic lights (Python scene backend)', () => research.signs, true],
   ['layersResearch', 'Our GLB buildings', 'Built houses from data/buildings (GLB)', () => research.buildings, true],

@@ -411,6 +411,67 @@ class OvertureParkingFilterTest(unittest.TestCase):
         self.assertEqual(out.ids.tolist(), ["a"])
 
 
+class LandUseParkFilterTest(unittest.TestCase):
+    @staticmethod
+    def _rect(x0, y0, x1, y1):
+        return np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]], np.float64)
+
+    def _features(self, ids, classes, rings):
+        n = len(ids)
+        coord_off = np.zeros(n + 1, np.int64)
+        pos = 0
+        for i, r in enumerate(rings):
+            coord_off[i] = pos
+            pos += len(r)
+        coord_off[n] = pos
+        lonlat = np.concatenate(rings, axis=0)
+        nn = np.arange(n + 1, dtype=np.int64)
+        cx = np.array([r[:, 0].mean() for r in rings])
+        cy = np.array([r[:, 1].mean() for r in rings])
+        return mg.Features("land_use", np.asarray(ids), np.full(n, mg.POLYGON, np.uint8),
+                           nn, nn, coord_off, lonlat, None, None, None,
+                           {"class": np.asarray(classes), "cx": cx, "cy": cy}, {})
+
+    def test_2gis_land_use_inside_an_immersive_park_is_dropped(self):
+        # the park footprint is the convex hull of the Immersive_* surfaces; ordinary 2GIS areas may sit
+        # inside its holes (a flowerbed between the paths) or cover it whole (Pedestrian_quarter square)
+        park_outer = self._rect(53.0, 56.0, 53.01, 56.01)
+        parks = [{"outer": park_outer, "holes": [], "bbox": [53.0, 56.0, 53.01, 56.01]}]
+        rings = [
+            self._rect(53.002, 56.002, 53.008, 56.008),   # 0: square inside the park
+            self._rect(53.004, 56.004, 53.006, 56.006),   # 1: flowerbed in a gap between the park surfaces
+            self._rect(52.995, 55.995, 53.015, 56.015),   # 2: big square enclosing the whole park
+            self._rect(53.02, 56.002, 53.03, 56.008),     # 3: parking outside the park stays
+            self._rect(53.02, 56.02, 53.03, 56.03),       # 4: forest outside the park stays
+        ]
+        feats = self._features(["a", "b", "c", "d", "e"],
+                               ["pedestrian", "flowerbed", "pedestrian", "parking", "forest"], rings)
+        md = mapdata.MapData.__new__(mapdata.MapData)
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": parks})()
+        out, ok = md._drop_land_use_in_parks(KEY, feats, "demand")
+        self.assertTrue(ok)
+        self.assertEqual(out.ids.tolist(), ["d", "e"])
+        self.assertEqual(out.coord_off[-1], len(out.lonlat))
+        # no parks in the cell: nothing is dropped
+        md.yandexosm = type("Y", (), {"immersive_polygons": lambda self, key, kind="demand": []})()
+        kept, ok = md._drop_land_use_in_parks(KEY, feats, "demand")
+        self.assertTrue(ok)
+        self.assertEqual(kept.ids.tolist(), ["a", "b", "c", "d", "e"])
+
+    def test_unavailable_parks_keep_the_land_use(self):
+        feats = self._features(["a"], ["pedestrian"],
+                               [self._rect(53.002, 56.002, 53.008, 56.008)])
+        md = mapdata.MapData.__new__(mapdata.MapData)
+
+        def boom(key, kind="demand"):
+            raise RuntimeError("server down")
+
+        md.yandexosm = type("Y", (), {"immersive_polygons": staticmethod(boom)})()
+        out, ok = md._drop_land_use_in_parks(KEY, feats, "demand")
+        self.assertFalse(ok)
+        self.assertEqual(out.ids.tolist(), ["a"])
+
+
 class MissingNodeTest(unittest.TestCase):
     def test_a_way_with_a_lost_node_is_dropped_not_bridged(self):
         # a way whose ring references a node the document does not carry: connecting the rest would make a sliver
