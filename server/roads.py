@@ -220,6 +220,7 @@ ONEWAY_STYLE = {"primary": 6.5, "secondary": 6.5, "tertiary": 4.0, "residential"
 # real streets have concrete sidewalks behind a curb and a double yellow centre line). Stock West
 # Coast USA materials. renderPriority: lower draws on top (WCUSA: lines 2-6, the asphalt strip 20).
 SIDEWALK = {"m": "sidewalk_concrete", "tl": 6.0, "p": 16, "w": 2.5}      # beyond the carriageway, city streets
+GOST_WALK_M = 2.0            # m: the Russian standard sidewalk width where panorama road masks cover a road
 # Storm drain inlets: a metal grate in the gutter (Driver Training's m_metal_grid_drain), DRAIN_IN m
 # before the real end of each sidewalk run (one per corner, where real inlets sit) and every
 # DRAIN_EVERY m along long runs (each is a DecalRoad: kept to ~40 per city tile)
@@ -3254,13 +3255,38 @@ def deck_width_fn(frame, cells):
     return ws_of
 
 
+def roadmasks_active():
+    """Whether the panorama road-width masks are loaded (roadmasks.py)."""
+    try:
+        import roadmasks
+        return roadmasks.active()
+    except Exception:
+        return False
+
+
 def taper_widths(width, tapers, lon, lat):
     """Per point (lon, lat arrays) the drawn width of a road width m wide with these tapers (road_tapers), smoothstepped
-    from the width at each joint to its own over the taper's length; None where no taper reaches any point (width
-    all along). Deterministic from absolute positions: every tile draws a road alike."""
-    if not tapers:
-        return None
+    from the width at each joint to its own over the taper's length, and the width measured by the panorama road
+    masks where they cover the road (roadmasks.profile: width at stations <= 1 m, spikes filtered, gaps
+    interpolated; outside the coverage the taper / base width); None where neither a taper nor a mask reaches any
+    point (width all along). Deterministic from absolute positions: every tile draws a road alike."""
     lon, lat = np.asarray(lon, np.float64), np.asarray(lat, np.float64)
+    mask_w = None
+    try:
+        import roadmasks
+        if lon.ndim == 1 and lon.size >= 2 and roadmasks.signature() is not None:
+            prof = roadmasks.profile(lon, lat, width)
+            if prof["any"]:
+                mw = prof["width"]
+                if np.isfinite(mw).any():
+                    mask_w = np.where(np.isfinite(mw), mw, np.nan)
+    except Exception as e:          # (masks never break a road: fall back to the taper / base width)
+        log.debug("road masks: %s: %s", type(e).__name__, e)
+        mask_w = None
+    if not tapers:
+        if mask_w is None or not np.isfinite(mask_w).any():
+            return None
+        return np.where(np.isfinite(mask_w), mask_w, float(width))
     out, hit = np.full(lon.shape, float(width)), False
     along = [t for t in tapers if len(t) > 4]   # (speed tapers: SPEED_TAPERS, along the road, quintic: in Rust)
     if along:
@@ -3286,6 +3312,9 @@ def taper_widths(width, tapers, lon, lat):
             hit = True
             t = np.clip(d / span, 0.0, 1.0)
             out += np.where(near, (target - width) * (1.0 - t * t * (3.0 - 2.0 * t)), 0.0)
+    if mask_w is not None and np.isfinite(mask_w).any():
+        hit = True
+        out = np.where(np.isfinite(mask_w), mask_w, out)
     return out if hit else None
 
 
@@ -7293,14 +7322,16 @@ def section_lines(ex, feats, i, spec, pts, frame, lon, left_hand, country, ws):
 
 
 def extras(spec, pts, lon, left_hand=False, country=None, osm=None, ws=None, shift=None, defer_dashes=False, phase=0.,
-           lane_growth=None):
+           lane_growth=None, mask=None):
     """The sidewalk / gutter / marking polylines of one road: [(look dict with m / tl / p, width, pts)].
     pts: its centreline (k, 3) in the anchor frame (a whole ground part: its broken lines' dashes start their cycle at
     its start, so they meet across tiles); lon: its longitude; country: ISO code (markings.style: the country's line
     colours, widths and dash patterns; by longitude when unknown); osm: OpenStreetMap's lane tags of the road
     (railtags.LANE_COLUMNS: the lines lane by lane, markings.lane_plan); ws: its width at each point of pts where
     it tapers (taper_widths: its edges, curbs and lane lines follow); shift: its lines' shift (m, + left) at
-    each point at a merge or split (shift_at: its markings only). Pure."""
+    each point at a merge or split (shift_at: its markings only); mask: the road's panorama mask profile
+    (roadmasks.profile: where it covers the road, the generated sidewalk is GOST 2.0 m and the lawn strips are its
+    setback; lawn sides get a sidewalk). Pure."""
     import markings
     from europewalks import LOW_EDGE_HEIGHT
     out = []
@@ -7312,16 +7343,30 @@ def extras(spec, pts, lon, left_hand=False, country=None, osm=None, ws=None, shi
     if kind not in BUILT:
         return out
     street = getattr(spec, "street", None)
-    if street is not None or has_sidewalks(spec):
-        layouts = street.walks() if street is not None else ((side, None) for side in walk_sides(spec, left_hand))
+    has_mask = mask is not None and bool(mask.get("any"))
+    if street is not None or has_sidewalks(spec) or (has_mask and kind == "paved"):
+        layouts = list(street.walks()) if street is not None else \
+            [(side, None) for side in walk_sides(spec, left_hand)]
+        if has_mask and street is None and kind == "paved":
+            have = {side for side, _ in layouts}
+            for side in (1, -1):
+                if side not in have and float(np.max(mask["lawn"][side])) > 0.25:
+                    layouts.append((side, None))
         for side, footway in layouts:
             width = footway.width if footway is not None else spec.walk
             setback = footway.setback if footway is not None else 0.
+            if has_mask and street is None:
+                if footway is None:
+                    width = GOST_WALK_M
+                lawn = mask["lawn"].get(side)
+                if lawn is not None:
+                    setback = np.asarray(lawn, np.float64)
             look = {**SIDEWALK, "side": side}
             if footway is not None:
                 look["footway"] = footway
             out.append((look, width, offset_polyline(pts, side * (wv / 2 + setback + width / 2))))
-            if not setback:
+            has_setback = bool(np.any(setback > 0)) if isinstance(setback, np.ndarray) else bool(setback)
+            if not has_setback:
                 gutter = LOW_GUTTER if footway is not None and footway.height <= LOW_EDGE_HEIGHT else GUTTER
                 out.append(({**gutter, "side": side}, gutter["w"],
                             offset_polyline(pts, side * (wv / 2 - gutter["w"] / 2))))
@@ -16530,10 +16575,23 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                                              roadwear.fall_of(wear, frame.lat0) if roadwear.tier_of(wear) >= 2 else 0.0)
     for fid, spec, pts, lon in roads:
         ws = None                               # (tapered where it meets a road of another width: road_tapers)
+        mask_prof = None
+        tla = tlo = None
+        if roadmasks_active() and spec.kind in BUILT:
+            try:
+                import roadmasks
+                tla, tlo, _ = frame.enu_to_geodetic(pts[:, 0], pts[:, 1], 0.0)
+                got = roadmasks.profile(tlo, tla, spec.width)
+                if got["any"]:
+                    mask_prof = got
+            except Exception as e:
+                log.debug("road masks: %s: %s", type(e).__name__, e)
+                mask_prof = None
         if fid in seen:
             tp = joint_desc(road_copies.get(fid, [seen[fid][:2]]), lambda f: road_tapers(f, urban_fn, widths, left_hand))
-            if tp:
-                tla, tlo, _ = frame.enu_to_geodetic(pts[:, 0], pts[:, 1], 0.0)
+            if tp or mask_prof is not None:
+                if tla is None:
+                    tla, tlo, _ = frame.enu_to_geodetic(pts[:, 0], pts[:, 1], 0.0)
                 ws = taper_widths(spec.width, tp, tlo, tla)
         half = spec.width / 2 if ws is None else (ws[:-1] + ws[1:]) / 4  # surface paints each segment at its mean
         traffic_lines.append((half, pts))
@@ -16546,7 +16604,7 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
         import lanesections
         phase = lanesections.phase(*seen[fid][:2]) if fid in seen else 0.
         ex = extras(spec, pts, lon, left_hand, line_country, lane_tags(*seen[fid][:2]) if fid in seen else None, ws,
-                    sh, defer_dashes=True, phase=phase) if fid not in jinternal or fid in whole else []    # inside a junction: none
+                    sh, defer_dashes=True, phase=phase, mask=mask_prof) if fid not in jinternal or fid in whole else []    # inside a junction: none
         if fid in jinternal:                    # (a through road's piece between two close junctions: its lines only)
             ex = [e for e in ex if e[0].get("kind")]
         if not ex:

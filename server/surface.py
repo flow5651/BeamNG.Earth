@@ -294,6 +294,13 @@ def paint_roads(idx, lat, lon, feats_list, square, urban_fn=None, widths=None, e
     segs = {k: ([], []) for k in ROAD_ORDER}    # kind -> (segments (m, 4) in samples, half widths in samples)
     lawn, verge, grass_verge = ([], []), ([], []), ([], [])
     footpaths = ([], [])
+    mask_lawn = ([], [])
+    try:
+        import roadmasks
+        masks_on = roadmasks.active()
+    except Exception:
+        roadmasks = None
+        masks_on = False
     seen = set()
     # The rural grass treatment is local to Romania and Hungary.
     eastern = european and 43. < la_c < 50. and 15. < lo_c < 31.
@@ -309,12 +316,24 @@ def paint_roads(idx, lat, lon, feats_list, square, urban_fn=None, widths=None, e
         ws = roadsmod.taper_widths(spec.width, tapers, x, y)     # (its width along it where it tapers: road_tapers)
         if ws is not None:
             width = ws
+        prof = None
+        if masks_on and len(x) >= 2:
+            try:
+                got = roadmasks.profile(x, y, spec.width)
+                if got["any"]:
+                    prof = got
+                    mw = got["width"]
+                    base = np.full(len(x), float(spec.width)) if ws is None else np.asarray(ws, np.float64)
+                    width = np.where(np.isfinite(mw), mw, base)
+            except Exception:
+                prof = None
+        mask_on = prof is not None
         if aisle:
             width += 2 * AISLE_STALLS_M         # the stalls either side (parking.aisle_spots): no grass under cars
         walks = roadsmod.has_sidewalks(spec)
         street = getattr(spec, "street", None)
         band = 0.0
-        if walks and street is None:
+        if walks and street is None and not mask_on:
             band = 2 * (spec.walk + square)     # the sidewalks (+ a sample: tufts at the outer edge): grass grew up
                                                 # through them (ground cover is the terrain's: Lauterbrunnen, Baltimore
                                                 # 2026-10-15); paved (footpaths), not the road's own material: a
@@ -326,11 +345,36 @@ def paint_roads(idx, lat, lon, feats_list, square, urban_fn=None, widths=None, e
         edge_reach = max((walk.setback + walk.width for _, walk in street.walks()), default=0.) if street else 0.
         reach = (float(np.max(width)) / 2 + band / 2 + ROAD_EDGE_M + max(edge_reach, 0 if walks else VERGE_M)) \
             / square + 2
+        if mask_on:
+            reach += (roadmasks.LAWN_MAX_M + roadsmod.GOST_WALK_M) / square + 2
         if c.max() < -reach or c.min() > w + reach or r.max() < -reach or r.min() > h + reach:
             return
         add(segs[kind], c, r, width / 2 + ROAD_EDGE_M)
         if band:
             add(footpaths, c, r, (width + band) / 2 + ROAD_EDGE_M)
+        if mask_on and street is None:
+            # Panorama road masks: lawn ribbon between the drawn road edge and the measured lawn edge, then the
+            # generated GOST sidewalk outside it (same sides and offsets as roads.extras); GRASS painted below
+            # after the footpaths and before the asphalt so the road covers the inner seam.
+            ll = np.c_[x, y]
+            scale = np.array([111320. * dmath.cos(math.radians(float(np.mean(y)))), 110540.])
+            local = np.c_[(ll - ll[0]) * scale, np.zeros(len(ll))]
+            sides = list(roadsmod.walk_sides(spec, False)) if walks else []
+            for side in (1, -1):
+                lawn = prof["lawn"][side]
+                if side not in sides and not walks and float(np.max(lawn)) > 0.25 and kind == "paved":
+                    sides.append(side)
+                if side in sides and walks:
+                    off = side * (width / 2 + lawn + roadsmod.GOST_WALK_M / 2)
+                    xy = roadsmod.offset_polyline(local, off)
+                    wc, wr = to_px(*(xy[:, :2] / scale + ll[0]).T)
+                    add(footpaths, np.asarray(wc, np.float64), np.asarray(wr, np.float64),
+                        roadsmod.GOST_WALK_M / 2 + .15)
+                if float(np.max(lawn)) > 0.05:
+                    off = side * (width / 2 + lawn / 2)
+                    xy = roadsmod.offset_polyline(local, off)
+                    wc, wr = to_px(*(xy[:, :2] / scale + ll[0]).T)
+                    add(mask_lawn, np.asarray(wc, np.float64), np.asarray(wr, np.float64), lawn / 2)
         if street is not None:
             for side, walk in street.walks():
                 # Independent strips leave the setback to the original ground.
@@ -385,7 +429,8 @@ def paint_roads(idx, lat, lon, feats_list, square, urban_fn=None, widths=None, e
                 continue
             # (all of it off the grid, with room for everything drawn beside it: no sample of it is painted)
             m = (specs[i].width + 2 * AISLE_STALLS_M + 2 * (specs[i].walk + square) + 2 * VERGE_M
-                 + 3 * roadsmod.median_width(specs[i])) / square + 4
+                 + 3 * roadsmod.median_width(specs[i]) + (2 * (roadmasks.LAWN_MAX_M + roadsmod.GOST_WALK_M + 2.0)
+                                                          if masks_on else 0.0)) / square + 4
             if not (c_hi[i] >= -m and c_lo[i] <= w + m and r_hi[i] >= -m and r_lo[i] <= h + m):
                 continue
             aisle = specs[i].kind == "paved" and \
@@ -460,6 +505,8 @@ def paint_roads(idx, lat, lon, feats_list, square, urban_fn=None, widths=None, e
         out[mask(grass_verge) & np.isin(out, (GRASS, LAWN, DIRT, FOREST, DRYGRASS, CROP, BUSH))] = GRASS
     if footpaths[0]:
         out[mask(footpaths)] = ROAD_MATERIAL["paved"]
+    if mask_lawn[0]:
+        out[mask(mask_lawn)] = GRASS
     for k in ROAD_ORDER:
         out[mask(segs[k])] = ROAD_MATERIAL[k]
     if pavement is not None:
@@ -2068,6 +2115,11 @@ class Surface:
             h.update(b"#")
         if not bus_only:            # a rebuilt 2GIS areas dataset repaints every block (areaground.signature)
             h.update(repr(areaground.signature(self.md)).encode())
+            try:
+                import roadmasks
+                h.update(repr(roadmasks.signature()).encode())
+            except Exception:
+                pass
         return h.digest()
 
     def paint_ground_pads(self, idx, lat, lon):

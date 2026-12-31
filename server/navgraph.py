@@ -671,7 +671,7 @@ def build(frame, feats_list, elev, centre, urban_fn=None, window=WINDOW_M, decks
                 xy = roads.offset_polyline(np.c_[xy, np.zeros(len(xy))], offset)[:, :2]
             names = [marks[v] for v in full]
             section_width = None
-            if lanesections.profile(feats, i):
+            if lanesections.profile(feats, i) or roads.roadmasks_active():
                 la, lon, _ = frame.enu_to_geodetic(xy[:, 0], xy[:, 1], 0.)
                 section_width = roads.taper_widths(spec.width, roads.road_tapers(
                     feats, urban_fn, widths, left_hand)[i], lon, la)
