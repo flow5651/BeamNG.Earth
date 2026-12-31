@@ -391,6 +391,7 @@ class Build:
         self.base, self.pads = self._keys()
         self.disk = ChunkDisk(self)
         self.hit_info = None
+        self.hit_qgrid = None       # (the quantised heights of the last hit: _write's qgrid, for the areas mesh)
 
     def _keys(self):
         """(base key, (chunk pad digests, block pad digest)); sets chunk_keys and block_key."""
@@ -564,6 +565,7 @@ class Build:
         idx, holes, meta, u = got
         import surface as surfacemod
         q, z_base, max_height, qgrid = heightmap.write_png(os.path.join(out_dir, name), u, self.q)
+        self.hit_qgrid = qgrid
         gz = heightmap.height_at(qgrid, z_base, max_height, self.cx, self.cy, *ground_at) if ground_at else None
         info = {"heightmap": name, "cx": self.cx, "cy": self.cy, "zBase": z_base, "maxHeight": max_height, "q": q,
                 "groundZ": None if gz is None else round(gz, 3), "minU": float(u.min()), "maxU": float(u.max())}

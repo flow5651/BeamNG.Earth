@@ -5296,9 +5296,18 @@ class Server:
     # (None, None) when the dataset is absent or the block has no paved area.
     def _area_rings(self, anchor, keep, cx, cy, info):
         import areamesh
-        size = self.layout.block * heightmap.SQUARE
-        return areamesh.export(self.out_dir, anchor.id, cx, cy, anchor.frame, keep, size,
+        return areamesh.export(self.out_dir, anchor.id, cx, cy, anchor.frame, keep, self.layout.block,
                                info["zBase"], info["maxHeight"], md=self.mapdata)
+
+    def _cached_areas(self, batch, anchor, cx, cy, info):
+        """The areas names of a block read from the disk cache: the same rings as a fresh build's, from the
+        qgrid blockcache wrote the heightmap from."""
+        if self.surface is None or getattr(batch, "hit_qgrid", None) is None:
+            info["areas"], info["ground"] = None, None
+            return
+        import areamesh
+        keep = areamesh.cached_keep(anchor.frame, cx, cy, self.layout.block, batch.hit_qgrid)
+        info["areas"], info["ground"] = self._area_rings(anchor, keep, cx, cy, info)
 
     def _make_heightmap_here(self, anchor, cx, cy, progress, t0, q, base=None, provisional=False, ground_at=(0.0, 0.0),
                              ground=False):
@@ -5363,6 +5372,7 @@ class Server:
             if got is not None:
                 got["stages"] = {"heights": time.perf_counter() - t0, "blockCache": time.perf_counter() - t1,
                                  "newShare": 0.0}
+                self._cached_areas(bc, anchor, cx, cy, got)
                 return self._finish_heightmap(anchor, cx, cy, got, t0, base, urgent=True, ground=ground)
         gen = elev
         if not provisional:

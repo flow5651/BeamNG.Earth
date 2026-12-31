@@ -1139,6 +1139,10 @@ def _build(aid, lat, lon, hm_zoom, q, cx, cy, size, out_dir, name, ter_name=None
         if got is not None:
             got["stages"] = {"heights": 0.0, "anchor": anchor_s, "blockCache": time.perf_counter() - t1,
                              "newShare": 0.0}
+            if _s.surface is not None and getattr(bc, "hit_qgrid", None) is not None:
+                keep = areamesh.cached_keep(frame, cx, cy, size, bc.hit_qgrid)
+                got["areas"], got["ground"] = areamesh.export(out_dir, aid, cx, cy, frame, keep, size,
+                                                               got["zBase"], got["maxHeight"], md=_s.md)
             got["started"], got["finished"] = started, time.time()
             return got
 

@@ -19,6 +19,8 @@ import numpy as np
 
 import areaground
 import cdae
+import fast
+import geodesy
 import heightmap
 
 log = logging.getLogger("earthd.areamesh")
@@ -145,6 +147,20 @@ def write(out_dir, areas_name, ground_name, rings, qgrid, z_base, max_height, sq
         log.debug("2GIS ground mesh: %s: %s", type(e).__name__, e)
         return areas_name, None
     return areas_name, ground_name
+
+
+def cached_keep(frame, cx, cy, size, qgrid):
+    """A minimal `keep` for export() of a block read from the disk cache: the lat/lon bounds of the block
+    (export only needs their min/max) and the quantised heights qgrid."""
+    xs, ys = heightmap.sample_coords(cx, cy, size)
+    xs = xs[[0, size // 2, size - 1]]
+    ys = ys[[0, size // 2, size - 1]]
+    if type(frame) is geodesy.EnuFrame:          # (as heightmap.surface: the native frame or any fallback)
+        lat, lon = fast._ef.block_coordinates(xs, ys, frame.origin, frame.rot)
+    else:
+        lat, lon, _ = frame.enu_to_geodetic(xs, ys[:, None], 0.0)
+        lat, lon = (np.broadcast_to(np.asarray(a, np.float64), (len(ys), len(xs))) for a in (lat, lon))
+    return {"lat": lat, "lon": lon, "qgrid": qgrid}
 
 
 def export(out_dir, aid, cx, cy, frame, keep, size, z_base, max_height, square=heightmap.SQUARE, md=None):
